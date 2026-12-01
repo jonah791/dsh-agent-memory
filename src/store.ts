@@ -385,6 +385,12 @@ export class MemoryStore {
           tags: draft.tags ?? [],
           ...(draft.aliases !== undefined ? { aliases: draft.aliases } : {}),
           ...(draft.cue !== undefined ? { cue: draft.cue } : {}),
+          // 证据坐标与作者（2026-12-01 · lh-e503fb3c 缺口）：L1 覆盖是**整条内容替换**，
+          // 坐标跟着新内容走——带就换新（不累积旧内容的位置），不带就保留原值。
+          // 原实现只换 title/body/tags，服务通道后来接上的坐标与作者写不进来：
+          // 实测 evolution-core 的固定槽位 `evolve-last-*` 证据字段恒为 null。
+          ...(draft.evidenceRefs !== undefined ? (mergeEvidence(undefined, draft.evidenceRefs) ?? {}) : {}),
+          ...(draft.author !== undefined ? { author: draft.author } : {}),
           updatedAt: now,
           accessedAt: now,
           ...(draft.source !== undefined ? { source: draft.source } : {}),

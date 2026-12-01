@@ -222,6 +222,32 @@ describe('MemoryStore · 去重合并（规格 §2.2）', () => {
     assert.deepEqual(stored.tags, ['preference', 'updated'])
   })
 
+  test('L1：同 key 覆盖时刷新证据坐标与作者（服务的固定槽位不再恒为 null）', async () => {
+    const first = await store.remember(draft({ key: 'evolve-last-wire' }))
+    const second = await store.remember(draft({
+      key: 'evolve-last-wire',
+      body: '新内容',
+      evidenceRefs: ['session|session-abc|42'],
+      author: { sessionId: 'session-abc', preset: 'alice-v3' },
+    }))
+    assert.equal(second.action, 'updated')
+    const stored = store.get('workspace-a', first.id)
+    assert.deepEqual(stored.evidenceRefs, ['session|session-abc|42'], '覆盖时坐标换成新的')
+    assert.equal(stored.author.sessionId, 'session-abc', '覆盖时作者跟着写')
+  })
+
+  test('L1：覆盖未带坐标 → 保留原值（不传 sessionId 时不抹掉已有）', async () => {
+    const first = await store.remember(draft({
+      key: 'slot.keep',
+      evidenceRefs: ['session|s1|1'],
+      author: { sessionId: 's1' },
+    }))
+    await store.remember(draft({ key: 'slot.keep', body: '无坐标覆盖' }))
+    const stored = store.get('workspace-a', first.id)
+    assert.deepEqual(stored.evidenceRefs, ['session|s1|1'])
+    assert.equal(stored.author.sessionId, 's1')
+  })
+
   test('L1：同 (scope, key) 跨 kind 视为同一槽位（key 即身份）', async () => {
     const first = await store.remember(draft({ key: 'slot.1', kind: 'fact' }))
     const second = await store.remember(draft({ key: 'slot.1', kind: 'knowledge', title: '新形态' }))
