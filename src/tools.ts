@@ -4425,7 +4425,7 @@ function buildGet(deps: MemoryToolDeps): ToolDefinition {
       },
       maxChars: {
         type: 'integer',
-        description: '正文最多取多少字符；**缺省 0 = 全文，不截断**。只有明确知道这条很大（压缩检查点可达 2.7 万字符）且只需看开头时才收窄——截断会在回执里点名原长与省略量，不静默。',
+        description: '正文最多取多少字符；**缺省 0 = 全文，不截断**。只有明确知道这条很大且只需看开头时才收窄——截断会在回执里点名原长与省略量，不静默。⚠ **别用「大概就几万字」来估**：压缩检查点（`checkpoint-archive`）按日合并、**正文追加且无上限**，同一天压缩 N 次就有 N 份全文；2026-12-08 实测全库 61 条检查点里最大 **21.3 万字符**、8 条超 10 万（中位数仅数千）。拿到一条检查点的 id 而没量过它的长度时，先传 `maxChars`（如 8000）再按回执自报的原长决定要不要读全。',
       },
       includeSensitive: {
         type: 'boolean',
@@ -4645,6 +4645,13 @@ function buildGet(deps: MemoryToolDeps): ToolDefinition {
       if (found.occurredAt !== undefined) temporal.push(`事件 ${found.occurredAt}`)
       if (temporal.length > 0) facts.push(`时效：${temporal.join(' · ')}`)
       facts.push(`时间：建 ${found.createdAt} · 改 ${found.updatedAt} · 读 ${found.accessedAt}`)
+      // 原长恒自报（v0.66 · 2026-12-08）：不传 maxChars 时是**盲读**——调用者事先不知道
+      // 要花多少上下文，而检查点按日合并、正文追加无上限（实测最大 21.3 万字符）。
+      // 只在「超大」时加一句提醒，小条目行形状不变（A3/A119b 纪律：无该属性者整行不变）。
+      const LARGE_BODY_CHARS = 20000
+      if (totalChars > LARGE_BODY_CHARS && truncated === undefined) {
+        facts.push(`⚠ 正文 ${totalChars} 字符（超大）——本次为全文；只想看开头请传 maxChars`)
+      }
       if (found.archived) {
         const reason = found.archivedReasonType !== undefined ? `（${found.archivedReasonType}）` : ''
         const detail = found.archivedReason !== undefined ? ` · ${found.archivedReason}` : ''

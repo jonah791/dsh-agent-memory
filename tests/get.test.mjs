@@ -311,3 +311,49 @@ test('G13 render 打出全文与元数据（渲染层是唯一到人眼前的通
   assert.match(text, new RegExp(entry.id))
   assert.match(text, /已归档/)
 })
+
+// ---------- G14 超大正文必须自报（v0.66 · 2026-12-08） ----------
+//
+// 立此条的实测依据：压缩检查点按日合并、**正文追加且无上限**（compaction-sink.ts 的
+// 日粒度合并键 + store 的「同标题正文追加」，两处都没有长度裁点）。2026-12-08 量得
+// 全库 61 条检查点里**最大 213,225 字符**、8 条超 10 万，而工具描述当时写的是
+// 「可达 2.7 万」——低估 8 倍。判据错，行为就跟着错：调用方据此判断「不传 maxChars
+// 也安全」，于是一次 21 万字符的盲读直接灌进上下文。
+//
+// 所以判据不是「截断要说」（那已有 G12），而是**不截断时也得让调用方看见它有多大**。
+
+test('G14 不传 maxChars 读超大正文时，必须自报体量并点名缓解手段', async () => {
+  const { store, byName } = setup()
+  const body = '巨'.repeat(25000) // 超过 LARGE_BODY_CHARS(20000) 阈值
+  const entry = await seed(store, { title: '超大检查点', body })
+
+  const result = await byName.get('memory_get').execute({ id: entry.id }, MAIN_EXEC)
+  assert.equal(result.ok, true)
+  assert.equal(result.truncated, undefined, '本次仍是全文（缺省不截断的语义不变）')
+  const line = result.entry.facts.find((f) => f.includes('25000'))
+  assert.ok(line !== undefined, `必须有一行报出 25000 字符，实际 facts=${JSON.stringify(result.entry.facts)}`)
+  assert.match(line, /maxChars/, '点名缓解手段，否则调用方知道大了也不知道怎么办')
+})
+
+test('G15 小条目行形状不变（无该属性者整行不得变化）', async () => {
+  const { store, byName } = setup()
+  // A3 / A119b 纪律：给大条目加的提醒，绝不能给每条小条目套一个空壳
+  const entry = await seed(store, { title: '小条目', body: '短正文' })
+
+  const result = await byName.get('memory_get').execute({ id: entry.id }, MAIN_EXEC)
+  const joined = result.entry.facts.join('\n')
+  assert.doesNotMatch(joined, /超大/, '小条目不得出现超大提醒')
+  assert.doesNotMatch(joined, /maxChars/, '小条目不得被塞缓解手段提示')
+  // 时间行仍必须在（证明 facts 整体没被这段改动吃掉）
+  assert.match(joined, /^时间：建 /m)
+})
+
+test('G16 超大提醒必须出现在渲染里（只写在结构化返回等于没写）', async () => {
+  const { store, byName } = setup()
+  const body = '巨'.repeat(25000)
+  const entry = await seed(store, { title: '超大渲染条目', body })
+  const tool = byName.get('memory_get')
+  const output = await tool.execute({ id: entry.id }, MAIN_EXEC)
+  const text = tool.output.render({ id: entry.id }, output).map((part) => part.text).join('\n')
+  assert.match(text, /25000/, '渲染层是唯一到人眼前的通道，提醒必须穿透到这里')
+})
