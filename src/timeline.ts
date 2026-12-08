@@ -17,6 +17,7 @@
 import type { MemoryConfig } from './types.ts'
 import type { Entry, TimelineLevel } from './types.ts'
 import type { MemoryStore } from './store.ts'
+import { isReadSideSkipTag } from './store.ts'
 import { withKeyLock } from './lock.ts'
 import type { CompressTraceEvent, CompressTraceSink } from './compress-trace.ts'
 
@@ -444,7 +445,14 @@ export class TimelineCompressor {
     }
 
     // 概要条目：标题 = 层级 + 时间范围；正文 = 自动元数据头 + LLM 正文；archiveRef = 原料 id
-    const tags = [...new Set(sources.flatMap((e) => e.tags))].slice(0, 32)
+    //
+    // ⚠ 标签并集**必须排除读取侧跳过判据**（2026-12-08 · v0.67 实测事故）：
+    // `COLD_CHECKPOINT_TAG` 这类标签答的是「这条要不要被检索面跳过」，属于**逐条身份**，
+    // 不是「这条涉及什么」的分类。原料里含压缩检查点很常见（每个有压缩的日子都有），
+    // 一并集就等于给概要盖了「跳过我」的标记 ⇒ **概要自己从检索面消失**。
+    // 实测中招 33 条 summary（含月概要 2026-11 / 周概要 W49），后果是最近一个月的历史整段失明。
+    // 判据真源在 store.ts::isReadSideSkipTag（`list` 的跳过判据与这里同源，杜绝两处漂移）。
+    const tags = [...new Set(sources.flatMap((e) => e.tags).filter((tag) => !isReadSideSkipTag(tag)))].slice(0, 32)
     const created = await this.store.remember({
       kind: 'summary',
       title: `${LEVEL_LABEL[level]} ${range.label}`,

@@ -19,6 +19,38 @@ import { COLD_CHECKPOINT_TAG } from './types.ts'
 export { COLD_CHECKPOINT_TAG }
 
 /**
+ * **读取侧跳过判据标签**（2026-12-08 · v0.67）——命中任一即「默认检索面看不见这条」。
+ *
+ * 它与分类标签（`compaction` / `判据` / `技能`）是**两种东西**，区别在于：
+ * - 分类标签答「这条涉及什么」⇒ **可以被并集继承**（摘要覆盖了什么主题，就该带什么主题）；
+ * - 读取侧判据答「这条要不要被跳过」⇒ **逐条身份，不可继承**。
+ *
+ * ⚠ 这个区分不是洁癖，是实测事故：`timeline.ts` 的摘要标签是原料并集，
+ * 而原料里含压缩检查点（带 `COLD_CHECKPOINT_TAG`）⇒ 概要一落库就自带「跳过我」的标记
+ * ⇒ **概要自己从检索面消失**。实测全库 33 条 summary 中招（33/33 的 archiveRef 都含冷存档原料，
+ * 反向对照 104 条正常摘要仅 1 条）；后果可复现：`recall('月概要 2026-11')` 返回 08/09/10，
+ * 偏偏差了最近那个月。**概要层是长期记忆的骨架，它被隐藏 = 最近的历史整段失明。**
+ *
+ * 新增读取侧跳过判据时**只改这一处**（list 的判据与 timeline 的过滤都从这里取）。
+ */
+export const READ_SIDE_SKIP_TAGS: ReadonlySet<string> = new Set<string>([COLD_CHECKPOINT_TAG])
+
+/** 单个标签是否是读取侧跳过判据（timeline 的「不可继承」过滤按标签粒度用这个） */
+export function isReadSideSkipTag(tag: string): boolean {
+  return READ_SIDE_SKIP_TAGS.has(tag)
+}
+
+/** 这条是否命中了读取侧跳过判据（`list` 与「标签不可继承」规则共用同一判据，杜绝两处漂移） */
+export function isReadSideSkipTagged(entry: Pick<Entry, 'tags'>): boolean {
+  const tags = entry.tags
+  if (tags === undefined || tags.length === 0) return false
+  for (const tag of tags) {
+    if (isReadSideSkipTag(tag)) return true
+  }
+  return false
+}
+
+/**
  * kv 最小接口：KvTable<string, Entry> 的能力子集。
  * 生产由 storage-domain 的 table('entries') 满足；测试注入内存实现。
  */
@@ -358,7 +390,7 @@ export class MemoryStore {
     const out: Entry[] = []
     for (const [, entry] of this.kv.entries()) {
       if (entry.scope !== scope) continue
-      if (!opts.includeArchive && (entry.archived || entry.tags?.includes(COLD_CHECKPOINT_TAG))) continue
+      if (!opts.includeArchive && (entry.archived || isReadSideSkipTagged(entry))) continue
       out.push({ ...entry })
     }
     return out
