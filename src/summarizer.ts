@@ -91,15 +91,33 @@ export function buildSummaryPrompt(input: SummarizeInput, maxChars: number = DEF
   // 逐次覆盖优先（v0.11.3）：重压要用比首次生成**更严**的尺子
   const limit = input.maxChars ?? maxChars
   const recompress = input.mode === 'recompress'
+  const recompressPhase = recompress ? input.recompressPhase : undefined
   const lines: string[] = []
   if (recompress) {
-    // 重压：输入是**一份已超预算的概要**（entries 只有它一条）。文案必须换——
-    // 沿用「N 条原始记忆条目」的说法，模型会把它当原料继续铺陈细节，压完还是超预算。
-    lines.push(
-      `你是一个长期记忆压缩引擎。下面是一份**已经超长**的${levelLabel}（时间范围：${input.range.label}），需要重压到预算内。`,
-    )
-    lines.push('请把它压缩为一份**更短**的概要：保留关键事实、决策、结论、数字、日期与引用，**删除铺陈与细节**。')
-    lines.push('它的原料条目已冷归档（概要自带 archiveRef 可深挖）⇒ **丢失细节是可接受的**：概要是导航层，不是存档。')
+    if (recompressPhase === 'segment') {
+      // 自动分段重压：输入只是原概要的一个片段。不能沿用「整份概要」的说法，
+      // 否则模型会试图补全没给它的上下文；也不能让它继续铺陈原文。
+      lines.push(
+        `你是一个长期记忆压缩引擎。下面是**已经超长**的${levelLabel}（时间范围：${input.range.label}）的一个分段原文，需要先把这一片段压成预算内的短摘要，供后续合并。`,
+      )
+      lines.push('请独立、忠实地压缩这个片段：保留其中的关键事实、决策、结论、数字、日期与引用，**删除铺陈、重复与细节**；不要补写片段没有给出的内容。')
+      lines.push('它的原料条目已冷归档（概要自带 archiveRef 可深挖）⇒ **丢失细节是可接受的**：概要是导航层，不是存档。')
+    } else if (recompressPhase === 'merge') {
+      // 自动分段重压的合并步：entries 是同一概要的各段摘要，不是原始记忆条目。
+      lines.push(
+        `你是一个长期记忆压缩引擎。下面是同一份**已经超长**的${levelLabel}（时间范围：${input.range.label}）经分段压缩得到的 ${input.entries.length} 份摘要，需要合并为一份最终概要。`,
+      )
+      lines.push('请合并并去重：覆盖所有分段的关键事实、决策、结论、数字、日期、引用与未完成事项，按主题整理；不得只保留第一段，也不要添加分段摘要没有给出的内容。')
+      lines.push('原料条目已冷归档（概要自带 archiveRef 可深挖）⇒ **丢失冗余细节是可接受的**：概要是导航层，不是存档。')
+    } else {
+      // 重压快路：输入是**一份已超预算的概要**（entries 只有它一条）。文案必须换——
+      // 沿用「N 条原始记忆条目」的说法，模型会把它当原料继续铺陈细节，压完还是超预算。
+      lines.push(
+        `你是一个长期记忆压缩引擎。下面是一份**已经超长**的${levelLabel}（时间范围：${input.range.label}），需要重压到预算内。`,
+      )
+      lines.push('请把它压缩为一份**更短**的概要：保留关键事实、决策、结论、数字、日期与引用，**删除铺陈与细节**。')
+      lines.push('它的原料条目已冷归档（概要自带 archiveRef 可深挖）⇒ **丢失细节是可接受的**：概要是导航层，不是存档。')
+    }
   } else {
     lines.push(
       `你是一个长期记忆压缩引擎。下面是 ${input.entries.length} 条${levelLabel}的原始记忆条目（时间范围：${input.range.label}）。`,
@@ -121,7 +139,9 @@ export function buildSummaryPrompt(input: SummarizeInput, maxChars: number = DEF
     lines.push(input.weeklyTemplate.trim())
   }
   lines.push('')
-  lines.push(recompress ? '待重压的概要：' : '原始条目：')
+  lines.push(recompress
+    ? (recompressPhase === 'segment' ? '待重压的片段：' : recompressPhase === 'merge' ? '待合并的分段概要：' : '待重压的概要：')
+    : '原始条目：')
   for (const [index, entry] of input.entries.entries()) {
     lines.push(`${index + 1}. **${entry.title}**${entry.tags.length > 0 ? `（标签：${entry.tags.join(', ')}）` : ''}`)
     lines.push(indentBody(entry.body))

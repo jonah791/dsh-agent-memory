@@ -163,7 +163,7 @@
 | `memory_version` | 版本 + 构建时刻（**动态**读 `package.json` 与产物 mtime） |
 | `memory_check` | **待处置的近重复欠账**（2026-10-28 起；取代原先恒返回空数组的「待沉淀建议」壳）：`remember` 命中相似条目却没给 `similarDisposition` 时，那些候选会一直列在这里，直到被销账 |
 | `memory_dispose` | **销账**：把 `memory_check` 列出的欠账标记为已处置，此后不再列为待处置。⚠ 它**只写销账记录，不执行实际处置**——合流用 `memory_merge`、补写用 `update`、判无关则无需动作。`disposition` ∈ `merged`/`updated`/`unrelated`；`reason` 必填（无理由的销账等于把欠账藏起来）；`candidateIds` 必须**真的撞过**（有 hit 历史），否则整批不写（fail-closed，防 id 拼错被静默吞掉）。⚠ 处置是**时间轴上的重置**，不是永久免检：同一候选之后再撞上会重新进榜 |
-| `memory_recompress` | **v0.11**：重压一条**超预算**的概要（用它自己的正文再压一次、整体替换，旧版进 `revisions`）；只对 `kind=summary` 且 level/bucket 齐全的条目有效，已在预算内则跳过（**不白跑一次调用**） |
+| `memory_recompress` | **v0.11 / v0.32.3**：重压一条**超预算**的概要——先整篇重压（快路）；仍超预算则自动按标题/段落/换行/字符有界切片（每段 ≤6000 字、最多 24 段）→逐段压缩→合并。**最终完整正文含包装头 ≤`maxChars` 才整体替换**并把旧正文推入 `revisions`；超长/不可压缩/并发改动 fail-closed，原文不动。只对 `kind=summary` 且 level/bucket 齐全的条目有效，已在预算内则跳过（**不白跑一次调用**） |
 | `memory_review_mark` | **v0.13 期**：给体检候选打「已裁决」标记；**只写侧车、绝不改条目**（不刷 `accessedAt`/`updatedAt`）；标记只对「当时那一版」有效——条目若再变动会自动重新纳入常规分档（不是永久免检） |
 | `memory_supersede` | **v0.24 替代关系的唯一写入口**（§5.16）：`id`（新）+ `supersedes[]`（旧，必填非空）+ 可选 `validAfter` / `overwrite`。一次调用写**两侧**（新 `.supersedes` ⊇ 旧 id；每个旧条目 `.supersededBy = 新 id`）；**旧条目不删不归档**（保留原值作对照）；**只留一层**（不递归展开祖先）。fail-loud 三处：id 不存在 / 自引用 / 旧条目已被**别的**条目替代过（二次替代需显式 `overwrite: true`；已是本次目标则幂等跳过） |
 
@@ -2501,4 +2501,3 @@ E3 与长度归一的关键区别：长度归一是**连续缩放**（对所有�
 - **U12 ~~夹具硬编码派生值~~ → 已解决（2026-09-15）**
 - **U11 侧车开关有两处未接线（诚实声明）**：`audit.access_trace.enabled` 与 `audit.proposal_log.enabled` 会被解析、写进配置对象，但 `index.ts` 的 writer 直接调 `appendAccessTrace` / `appendProposalRecord`，**不读该开关** ⇒ 设 `enabled: false` 目前**不生效**（文档曾承诺「可关」，属声明与实现背离）。v0.8 只把 `compress_trace` 接通到各 workspace 配置（`makeCompressTrace` 读 `cfg.audit.compressTrace`）；另两处需要把 config 传进 writer 签名（独立小重构），**未做**。倾向：与下一次触碰 `tools.ts` 的改动合并处理，避免为开关单独动一次组合。
 - **U12 ~~夹具硬编码派生值~~ → 已解决（2026-09-15）**：`role.test.mjs` / `audit.test.mjs` / `centroid.test.mjs` 三处把 `WID` 写死为 `'c:/Users/Alice/proj'`，而 POSIX 下 `resolve()` 语义不同 ⇒ 作用域不匹配、12 个 A 测试在 node 22/WSL 侧静默红（**Windows 侧一直绿，所以长期未被发现**）。改为调用 `workspaceIdOf(CWD)` 派生后双平台同源：WSL mjs **179/179**、Windows `test:all` **261（260 pass + 1 skip）**。**遗留**：`.ts` 套件在 node 22 仍不可跑（需 node ≥24，见 U2）——已在脚本旁注明前提。
-

@@ -91,6 +91,9 @@ import {
   type EntityStore,
 } from './entities.ts'
 import type { SourcePatch, SourceStore, SourceType } from './sources.ts'
+import { MAX_REVISIONS, MAX_REVISION_REASON, pushRevision } from './revision.ts'
+
+export { MAX_REVISIONS, MAX_REVISION_REASON, pushRevision }
 
 /** 概要重压的外部结果（工具层回报用；与 timeline.RecompressResult 解耦，界面只认这几个读数） */
 export interface RecompressOutcome {
@@ -1411,11 +1414,6 @@ function buildRecall(deps: MemoryToolDeps): ToolDefinition {
 export const MAX_BULK_FORGET = 500
 /** 批量遗忘缺省上限 */
 export const DEFAULT_BULK_FORGET = 100
-/** 每条例目保留的修订快照数（旧→新，超出丢最旧） */
-export const MAX_REVISIONS = 3
-/** 修订原因的长度上限（写入侧唯一裁点；200 字够说清「为什么改」而不会变成第二个正文） */
-export const MAX_REVISION_REASON = 200
-
 /** 子串出现次数（patch 唯一性判据） */
 export function countOccurrences(haystack: string, needle: string): number {
   if (needle === '') return 0
@@ -1466,28 +1464,6 @@ export function applyTextMode(
   if (options.text === undefined) throw new Error('update: replace 模式需要 text')
   const { title, body } = splitText(options.text)
   return { title, body }
-}
-
-/** 修订留痕（v0.9）：把「改前快照」推入 revisions，保留最近 MAX_REVISIONS 条（旧→新） */
-export function pushRevision(
-  existing: { title: string; body: string; revisions?: Revision[] },
-  mode: 'replace' | 'append' | 'patch',
-  by?: string,
-  reason?: string,
-): Revision[] {
-  const prev = existing.revisions ?? []
-  // 原因在这里**一次**裁剪到 200 字：写入侧是唯一裁点（读取侧再裁就成了两个真相，
-  // 同 revisions 的条数纪律）。空串/纯空白视同未给——「给了个空理由」不是理由。
-  const trimmed = reason?.trim() ?? ''
-  const snapshot: Revision = {
-    at: new Date().toISOString(),
-    prevTitle: existing.title,
-    prevBody: existing.body,
-    mode,
-    ...(by !== undefined ? { by } : {}),
-    ...(trimmed.length > 0 ? { reason: trimmed.slice(0, MAX_REVISION_REASON) } : {}),
-  }
-  return [...prev, snapshot].slice(-MAX_REVISIONS)
 }
 
 /**
@@ -6675,7 +6651,7 @@ function buildRecompress(deps: MemoryToolDeps): ToolDefinition {
   return defineTool({
     name: 'memory_recompress',
     deferLoading: true,
-    description: '重压一条已超预算的概要（正文超过 summary_max_chars）：用**它自己的正文**再压一次，压完**整体替换**（旧版进 revisions 可回溯）。⚠ 只对 kind=summary 且 level/bucket 齐全的条目有效；已在预算内则跳过（不白跑一次 LLM）。与常规时间压缩的分工：常规压缩「已存在即跳过」，本工具正是那个幂等结果的**显式出口**。',
+    description: '重压一条已超预算的概要：先用自己的正文整篇重压一次（快路）；若产出仍超预算，自动按标题/段落/换行/字符切成有界片段，逐段压缩后合并（最多 24 段，失败不递归重试）。最终正文+包装头必须 ≤ maxChars 才**整体替换**并把旧版推入 revisions；超限或并发改动则 fail-closed 保持原文不动。只对 kind=summary 且 level/bucket 齐全的条目有效；已在预算内跳过。与常规时间压缩的分工：常规压缩「已存在即跳过」，本工具是那个幂等结果的显式出口。',
     parameters: {
       id: { type: 'string', description: '概要条目 id（来自 memory_audit 的候选，或 recall / memory_browse 的输出）。' },
       maxChars: { type: 'integer', description: '本次重压的正文上限（字符）；缺省 4000 —— 比首压预算 6000 更严，因为重压的触发条件恰恰是「它超了」。' },
@@ -6697,8 +6673,10 @@ function buildRecompress(deps: MemoryToolDeps): ToolDefinition {
           ? (value.note === 'over-budget'
             // 2026-11-03 实测两样本：月概要 20,710→20,973（变长）、20,973→20,960（只省 13）。
             // 两万字级别的概要靠「再压一次」压不动 ⇒ 这里必须给出下一步，否则它是个没有出口的状态。
-            ? `未重压：产出仍超预算（LLM 产了 ${value.afterChars} 字，正文保持原 ${value.beforeChars} 字不动）—— 这个量级再压一次通常无效，改用分片压（分段产出摘要再合并）`
-            : `未重压：${value.note}（原 ${value.beforeChars} 字）`)
+            ? `未重压：产出仍超预算（LLM 最后一次产了 ${value.afterChars} 字；单次快路与自动分段重压都未达到预算，正文保持原 ${value.beforeChars} 字不动）`
+            : value.note === 'not-compressible'
+              ? `未重压：当前预算无法完成分段重压（原 ${value.beforeChars} 字保持不动）——可提高 maxChars 后重试`
+              : `未重压：${value.note}（原 ${value.beforeChars} 字）`)
           : `已重压：${value.beforeChars} → ${value.afterChars} 字（省 ${value.beforeChars - value.afterChars}；旧版仍在 revisions 里可回溯）`,
       }],
     },

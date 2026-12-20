@@ -20,6 +20,7 @@ import type { MemoryStore } from './store.ts'
 import { isReadSideSkipTag } from './store.ts'
 import { withKeyLock } from './lock.ts'
 import type { CompressTraceEvent, CompressTraceSink } from './compress-trace.ts'
+import { pushRevision } from './revision.ts'
 
 /** 压缩目标层级（金字塔：日概要 → 周概要 ← 日概要再总结 → 月概要 ← 周概要再总结 → 年概要 ← 月概要再总结） */
 export type CompressionLevel = 'day' | 'week' | 'month' | 'year'
@@ -71,6 +72,13 @@ export interface SummarizeInput {
    *   继续铺陈细节，于是压完还是超预算。
    */
   mode?: 'compress' | 'recompress'
+  /**
+   * 重压阶段（仅 mode='recompress' 时使用）：
+   * - `'segment'`：输入是原概要的一个有界片段，独立压成短摘要，等待合并；
+   * - `'merge'`：entries 是同一概要的各段摘要，合并去重为最终正文。
+   * 缺省 = 单次整篇重压的快路（保持旧调用形状不变）。
+   */
+  recompressPhase?: 'segment' | 'merge'
 }
 
 /** 总结函数：条目列表 → 概要正文（LLM 直调或测试 fake） */
@@ -94,8 +102,12 @@ export interface RecompressResult {
   summary: Entry | null
   /** true = 本次未执行 */
   skipped: boolean
-  /** 结果原因：recompressed | no-summary | within-budget | raced（他方已改动，让位不覆盖）| over-budget（产出仍超预算，fail-closed 不落盘） */
-  reason: 'recompressed' | 'no-summary' | 'within-budget' | 'raced' | 'over-budget'
+  /**
+   * 结果原因：recompressed | no-summary | within-budget |
+   * raced（他方已改动，让位不覆盖）| over-budget（产出仍超预算，fail-closed 不落盘）|
+   * not-compressible（预算连包装头都容不下、切片超界或预算不足以分给各段，fail-closed）
+   */
+  reason: 'recompressed' | 'no-summary' | 'within-budget' | 'raced' | 'over-budget' | 'not-compressible'
   /** 重压前正文长度（字符） */
   beforeChars: number
   /** 重压后正文长度（字符） */
@@ -112,6 +124,82 @@ export interface RecompressResult {
  * 不是实测最优值；真值待重压上线后用「压完是否回到预算内」的读数校准。
  */
 export const DEFAULT_RECOMPRESS_MAX_CHARS = 4000
+
+/**
+ * 自动分段重压的固定上界（v0.32.3 · lh-877178a4）。
+ *
+ * 背景：默认预算 4000 时，17,336 字日概要两次单次重压产出 8,868 / 17,242 字，
+ * 只能 fail-closed。这里给「单次快路失败」一条有界退路，不改变快路参数，也不把成本变成无限重试：
+ * - 每段原文 ≤ 6000 字（按 Markdown 标题/段落/行/硬字符逐级切）；
+ * - 最多 24 段；连单次快路在内 LLM 调用上界 = 1 + 24 + 1 = 26 次；
+ * - 各段合起来只请求内容预算的 75%，合并请求 95%——留出模型「贴预算交卷」的余量；
+ * - 中间产物总长硬闸 = 内容预算的 2 倍；单段已超过完整内容预算、或累计越界即 fail-closed。
+ *
+ * 字符口径：**maxChars 约束落库后的整条 body**（含更新时间范围/原长的包装头），不是只约束 LLM 原文。
+ * 任一环节失败都不写库，原正文/编号/元数据保持不动；只有最终正文通过校验才 update 一次。
+ */
+export const RECOMPRESS_SEGMENT_INPUT_CHARS = 6000
+export const MAX_RECOMPRESS_SEGMENTS = 24
+export const RECOMPRESS_SEGMENT_BUDGET_SHARE = 0.75
+export const RECOMPRESS_MERGE_BUDGET_SHARE = 0.95
+export const RECOMPRESS_INTERMEDIATE_BUDGET_FACTOR = 2
+
+/**
+ * 为重压切分原文（纯函数）：优先停在 Markdown 标题，其次空行/段落、换行，最后按字符硬切。
+ * 不丢字符、不重复字符（chunks.join('') === text）；每段长度 ≤ limit。
+ * 无任何自然边界的超长连续文本（「不可分块」）由最后的硬切兜底，不因找不到章节而放弃。
+ */
+export function splitSummaryForRecompression(text: string, limit: number): string[] {
+  if (!Number.isFinite(limit) || limit < 1) throw new Error(`重压分段上限非法：${String(limit)}`)
+  const maxChars = Math.floor(limit)
+  if (text.length === 0) return []
+  if (text.length <= maxChars) return [text]
+  const separators: RegExp[] = [
+    /(?=\n#{1,6}[ \t])/,       // 标题起新行：保留前导换行在下一段
+    /(?=\n[ \t]*\n)/,          // 空行分段：保留空行在下一段
+    /(?=\n)/,                  // 普通换行：保留在下一段
+  ]
+  const splitAt = (source: string, depth: number): string[] => {
+    if (source.length <= maxChars) return [source]
+    if (depth >= separators.length) {
+      const hard: string[] = []
+      let at = 0
+      while (at < source.length) {
+        let end = Math.min(at + maxChars, source.length)
+        // 容量允许时不要切在 UTF-16 代理对中间：孤立代理项送进 LLM 可能在编码侧损坏。
+        const high = end > at && end < source.length ? source.charCodeAt(end - 1) : 0
+        const low = end < source.length ? source.charCodeAt(end) : 0
+        if (end - at >= 2 && high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff) end -= 1
+        hard.push(source.slice(at, end))
+        at = end
+      }
+      return hard
+    }
+    const parts = source.split(separators[depth]!)
+    if (parts.length <= 1) return splitAt(source, depth + 1)
+    const chunks: string[] = []
+    let current = ''
+    for (const part of parts) {
+      if (part.length === 0) continue
+      if (part.length > maxChars) {
+        if (current.length > 0) {
+          chunks.push(current)
+          current = ''
+        }
+        chunks.push(...splitAt(part, depth + 1))
+        continue
+      }
+      if (current.length > 0 && current.length + part.length > maxChars) {
+        chunks.push(current)
+        current = ''
+      }
+      current += part
+    }
+    if (current.length > 0) chunks.push(current)
+    return chunks
+  }
+  return splitAt(text, 0)
+}
 
 /** 层级显示名（概要标题用） */
 const LEVEL_LABEL: Record<CompressionLevel, string> = {
@@ -527,6 +615,14 @@ ${text}`,
     }
 
     const range = bucketRange(level, bucket)
+    const header = `> 时间范围：${range.label} · 重压自 ${beforeChars} 字\n\n`
+    // maxChars 量的是**落库后的完整 body**。先扣掉每次都会重写的包装头，LLM 正文只能用它剩下的额度。
+    const contentBudget = maxChars - header.length
+    if (contentBudget <= 0) {
+      return { summary: existing, skipped: true, reason: 'not-compressible', beforeChars, afterChars: beforeChars }
+    }
+
+    // ── 快路：整篇一次重压（保留旧调用形状与 maxChars 透传）─────────────────
     const text = await this.summarize({
       entries: [existing],
       level,
@@ -535,31 +631,133 @@ ${text}`,
       maxChars,
       mode: 'recompress',
     })
+    const racedAfterSingle = this.racedRecompression(scope, existing)
+    if (racedAfterSingle !== null) return racedAfterSingle
     const trimmed = text.trim()
     if (trimmed.length === 0) {
       throw new Error(`概要重压失败：${level} ${bucket} 总结产出为空`)
     }
 
-    // 写前复核（同 compressUnitLocked 的理由：多实例共享 DSH_HOME 是常态工况）：
-    // 若这段 LLM 往返期间该条目已被他方改动，本次结果基于的是**旧正文** ⇒ 让位、不覆盖。
-    const fresh = this.store.get(scope, existing.id)
-    if (fresh === undefined || fresh.body.length !== beforeChars) {
-      return { summary: fresh ?? null, skipped: true, reason: 'raced', beforeChars, afterChars: fresh?.body.length ?? 0 }
+    // 快路成功：LLM 正文 + 包装头都压进 maxChars 才允许落库（旧版只量 LLM 原文，头会把总长顶出预算）。
+    if (trimmed.length <= contentBudget) {
+      return this.commitRecompression(scope, existing, beforeChars, `${header}${trimmed}`)
     }
 
-    // 长度校验（fail-closed · 2026-11-03 两个独立样本）：
-    // `summarizer.ts` 的 prompt 已写明「正文不超过 ${limit} 字」，但 **LLM 不照做时代码照样落盘**：
-    // 月概要 20,710→20,973（+263），次日再压 20,973→20,960（只省 13，仍超预算 3.5 倍），
-    // 两次都返回 `recompressed`。重压的整个存在意义就是「压回预算内」，
-    // 不校验 = 这个工具可以反向工作，且失败被报成成功，`memory_audit` 会一直把它列进 REVIEW。
-    if (trimmed.length > maxChars) {
-      // afterChars 报**产出长度**而非正文长度：skipped=true 已声明「本次未执行」，
-      // 调用方需要知道「LLM 到底产了多长」才能判断要不要换策略（分片压 vs 再压一次）。
-      return { summary: existing, skipped: true, reason: 'over-budget', beforeChars, afterChars: trimmed.length }
+    // ── 慢路：单次仍超预算 → 有界分段压缩 → 合并 → 最终长度校验 ─────────────────
+    return this.recompressSegmented(scope, level, bucket, existing, range, header, contentBudget)
+  }
+
+  /**
+   * 分段重压（分段本身不落库；只有合并结果通过校验才调用一次 store.update）。
+   *
+   * 先对原稿做有界切片，每片独立压成段摘要，再把各段摘要合并成最终正文。
+   * 每次 await 后都按「正文 + updatedAt」精确比对原始快照：他方在这段很长的时间里改过就 raced 让位。
+   * 任一中间输出超界/为空即停，不写库、不丢原修订；总调用数由切片上限固定（不是递归重试）。
+   */
+  private async recompressSegmented(
+    scope: string,
+    level: CompressionLevel,
+    bucket: string,
+    existing: Entry,
+    range: BucketRange,
+    header: string,
+    contentBudget: number,
+  ): Promise<RecompressResult> {
+    const beforeChars = existing.body.length
+    // 至少切成两片（单次快路已经试过整篇）；自然边界怎么切都不丢字符，无边界时硬切。
+    const segmentLimit = Math.min(RECOMPRESS_SEGMENT_INPUT_CHARS, Math.max(1, Math.ceil(existing.body.length / 2)))
+    const chunks = splitSummaryForRecompression(existing.body, segmentLimit)
+    if (chunks.length <= 1 || chunks.length > MAX_RECOMPRESS_SEGMENTS || contentBudget < chunks.length) {
+      return { summary: existing, skipped: true, reason: 'not-compressible', beforeChars, afterChars: beforeChars }
     }
 
+    const segmentRequest = Math.max(1, Math.floor(contentBudget * RECOMPRESS_SEGMENT_BUDGET_SHARE / chunks.length))
+    const intermediateLimit = Math.max(1, Math.floor(contentBudget * RECOMPRESS_INTERMEDIATE_BUDGET_FACTOR))
+    const segmentEntries: Entry[] = []
+    let intermediateChars = 0
+    for (const [index, chunk] of chunks.entries()) {
+      const raw = await this.summarize({
+        entries: [{
+          ...existing,
+          id: `${existing.id}:recompress-input:${index + 1}`,
+          title: `${existing.title} · 分段 ${index + 1}/${chunks.length}`,
+          body: chunk,
+        }],
+        level,
+        bucket,
+        range,
+        maxChars: segmentRequest,
+        mode: 'recompress',
+        recompressPhase: 'segment',
+      })
+      const raced = this.racedRecompression(scope, existing)
+      if (raced !== null) return raced
+      const part = raw.trim()
+      if (part.length === 0) {
+        throw new Error(`概要重压失败：${level} ${bucket} 第 ${index + 1}/${chunks.length} 段总结产出为空`)
+      }
+      // 单段已经超过最终全部内容预算，或累计中间产物越过上界 ⇒ fail-closed，不把失控输入送进合并调用。
+      if (part.length > contentBudget || intermediateChars + part.length > intermediateLimit) {
+        return { summary: existing, skipped: true, reason: 'over-budget', beforeChars, afterChars: part.length }
+      }
+      intermediateChars += part.length
+      segmentEntries.push({
+        ...existing,
+        id: `${existing.id}:recompress-part:${index + 1}`,
+        title: `${existing.title} · 分段摘要 ${index + 1}/${chunks.length}`,
+        body: part,
+      })
+    }
+
+    const mergeRequest = Math.max(1, Math.floor(contentBudget * RECOMPRESS_MERGE_BUDGET_SHARE))
+    const raw = await this.summarize({
+      entries: segmentEntries,
+      level,
+      bucket,
+      range,
+      maxChars: mergeRequest,
+      mode: 'recompress',
+      recompressPhase: 'merge',
+    })
+    const racedAfterMerge = this.racedRecompression(scope, existing)
+    if (racedAfterMerge !== null) return racedAfterMerge
+    const merged = raw.trim()
+    if (merged.length === 0) {
+      throw new Error(`概要重压失败：${level} ${bucket} 合并产出为空`)
+    }
+    // 最终闸：合并输出 + 包装头必须 ≤ maxChars（contentBudget 已扣除头长）。超一字也不落盘。
+    if (merged.length > contentBudget) {
+      return { summary: existing, skipped: true, reason: 'over-budget', beforeChars, afterChars: merged.length }
+    }
+    return this.commitRecompression(scope, existing, beforeChars, `${header}${merged}`)
+  }
+
+  /**
+   * 跨 await 的快照复核：只比较正文长度不够（同长度改写会漏掉）；同时比较 updatedAt。
+   * 缺失、正文变了、或更新时间变了都让位（raced）。调用者拿到非 null 就直接 return。
+   */
+  private racedRecompression(scope: string, original: Entry): RecompressResult | null {
+    const fresh = this.store.get(scope, original.id)
+    if (fresh !== undefined && fresh.body === original.body && fresh.updatedAt === original.updatedAt) return null
+    return {
+      summary: fresh ?? null,
+      skipped: true,
+      reason: 'raced',
+      beforeChars: original.body.length,
+      afterChars: fresh?.body.length ?? 0,
+    }
+  }
+
+  /** 唯一写点：整体替换正文并把旧正文推入 revisions（复用 update 的同一快照实现）。 */
+  private async commitRecompression(
+    scope: string,
+    existing: Entry,
+    beforeChars: number,
+    body: string,
+  ): Promise<RecompressResult> {
     const updated = await this.store.update(scope, existing.id, {
-      body: `> 时间范围：${range.label} · 重压自 ${beforeChars} 字\n\n${trimmed}`,
+      body,
+      revisions: pushRevision(existing, 'replace', undefined, 'memory_recompress：自动重压并整体替换'),
     })
     if (updated === undefined) {
       return { summary: null, skipped: true, reason: 'no-summary', beforeChars, afterChars: 0 }

@@ -15,6 +15,7 @@ import {
   dayBucket, weekBucket, monthBucket, yearBucket, bucketKey,
   previousBucketKey, bucketRange, bucketBelongsTo,
   findPendingCompressions, TimelineCompressor,
+  splitSummaryForRecompression, RECOMPRESS_SEGMENT_INPUT_CHARS, MAX_RECOMPRESS_SEGMENTS,
 } from '../lib/timeline.js'
 import { MemoryStore, memoryKey } from '../lib/store.js'
 import { DEFAULT_CONFIG } from '../lib/config.js'
@@ -70,6 +71,9 @@ describe('recompressUnit：把超预算概要用它自己的正文压回去', ()
     assert.equal(after.id, created, '★ update 而非新建（同一条目、同 id）')
     assert.ok(!after.body.includes(BIG), '★ 不是追加：旧正文未被整体保留')
     assert.ok(after.body.includes('重压自 9000 字'), '抬头记录重压前的长度（可回溯）')
+    assert.equal(after.revisions?.length, 1, '旧版正文真的进入 revisions（不只是注释里承诺）')
+    assert.equal(after.revisions[0].prevBody, BIG, '修订快照保留完整原文')
+    assert.equal(after.revisions[0].mode, 'replace')
   })
 
   test('已在预算内 ⇒ 跳过且**不调 LLM**（不白跑）', async () => {
@@ -122,6 +126,247 @@ describe('recompressUnit：把超预算概要用它自己的正文压回去', ()
     assert.equal(r.reason, 'recompressed')
     const after = store.list(WID, { includeArchive: true }).find((e) => e.id === created)
     assert.ok(after.body.includes('重压自 9000 字'), '正常路径的抬头仍在')
+  })
+})
+
+// ---------- v0.32.3 · lh-877178a4：自动重做超预算概要的有界分段 ----------
+
+describe('recompressUnit：有界分段、合并与 fail-closed', () => {
+  const WID = 'workspace-recompress'
+  const BUCKET = '2026-12-19'
+  const makeBody = (length) => {
+    const pattern = '## 分节\n\n- 保留关键事实、决定、日期、数字、路径与下一步。\n'
+    return pattern.repeat(Math.ceil(length / pattern.length)).slice(0, length)
+  }
+  const seed = async (body) => {
+    const kv = new MemoryKv()
+    const store = new MemoryStore(kv)
+    const title = '日概要 2026-12-19'
+    const r = await store.remember({
+      kind: 'summary', title, body, tags: ['压缩'], scope: WID, level: 'day', bucket: BUCKET,
+    })
+    return { kv, store, id: r.id, title }
+  }
+  const phaseOf = (input) => input.recompressPhase ?? 'single'
+
+  test('★★ 17,336 字超预算概要：快路仍超 ⇒ 分段摘要 ⇒ 合并后 ≤6,000 字，保留同一条目与旧版', async () => {
+    const source = makeBody(17_336)
+    const { store, id, title } = await seed(source)
+    const calls = []
+    const segmentOutputs = []
+    const summarize = async (input) => {
+      calls.push(input)
+      if (input.recompressPhase === undefined) return '单'.repeat(input.maxChars + 1000) // 快路如实测一样不达标
+      if (input.recompressPhase === 'segment') {
+        const part = `段摘要${segmentOutputs.length + 1}：` + '精'.repeat(180)
+        segmentOutputs.push(part)
+        return part
+      }
+      if (input.recompressPhase === 'merge') return '最终概要：合并三段并去重。'
+      throw new Error('未知阶段')
+    }
+
+    const r = await new TimelineCompressor(store, DEFAULT_CONFIG, summarize)
+      .recompressUnit(WID, 'day', BUCKET, { maxChars: 6000 })
+
+    const segmentCalls = calls.filter((c) => c.recompressPhase === 'segment')
+    assert.equal(calls[0].recompressPhase, undefined, '第一拍必须是整篇快路')
+    assert.equal(calls[0].entries[0].id, id)
+    assert.equal(calls[0].entries[0].body, source)
+    assert.equal(calls[0].maxChars, 6000)
+    assert.ok(segmentCalls.length >= 2 && segmentCalls.length <= MAX_RECOMPRESS_SEGMENTS)
+    assert.equal(calls.length, segmentCalls.length + 2, '1 快路 + N 分段 + 1 合并；无隐藏重试')
+    assert.deepEqual(segmentCalls.map((c) => c.entries[0].body).join(''), source, '分段覆盖原文、不丢不重')
+    for (const c of segmentCalls) {
+      assert.ok(c.entries[0].body.length <= RECOMPRESS_SEGMENT_INPUT_CHARS)
+      assert.equal(c.entries[0].id, `${id}:recompress-input:${calls.indexOf(c)}`, '段输入是临时视图，不改库')
+      assert.equal(c.mode, 'recompress')
+      assert.ok(c.maxChars > 0 && c.maxChars < 6000)
+    }
+    const merge = calls.at(-1)
+    assert.equal(merge.recompressPhase, 'merge')
+    assert.deepEqual(merge.entries.map((e) => e.body), segmentOutputs, '合并只吃各段摘要')
+    assert.equal(r.reason, 'recompressed')
+    assert.equal(r.skipped, false)
+    assert.equal(r.beforeChars, 17_336)
+    assert.equal(r.afterChars, r.summary.body.length)
+    assert.ok(r.afterChars <= 6000, `完整落库正文必须 ≤6000，实测 ${r.afterChars}`)
+    assert.ok(r.afterChars < r.beforeChars)
+
+    const after = store.get(WID, id)
+    assert.equal(after.id, id, 'update 同一条目，不新建')
+    assert.equal(after.title, title)
+    assert.equal(after.kind, 'summary')
+    assert.equal(after.level, 'day')
+    assert.equal(after.bucket, BUCKET)
+    assert.deepEqual(after.tags, ['压缩'])
+    assert.equal(after.body, r.summary.body)
+    assert.ok(after.body.startsWith('> 时间范围：2026-12-19 · 重压自 17336 字\n\n'))
+    assert.ok(after.body.includes('最终概要：合并三段并去重。'))
+    assert.equal(after.revisions?.length, 1)
+    assert.equal(after.revisions[0].prevBody, source, '修订里保留完整原文')
+    assert.match(after.revisions[0].reason, /memory_recompress/)
+    assert.equal(store.list(WID, { includeArchive: true }).length, 1, '全过程只在原条目写一次，未落中间副本')
+  })
+
+  test('★ 不可分块（无标题/空行/换行的超长连续文本）：字符硬切兜底，仍成功压回预算', async () => {
+    const source = '实'.repeat(17_336)
+    const parts = splitSummaryForRecompression(source, RECOMPRESS_SEGMENT_INPUT_CHARS)
+    assert.deepEqual(parts.map((p) => p.length), [6000, 6000, 5336])
+    assert.equal(parts.join(''), source, '硬切不丢不重')
+
+    const { store, id } = await seed(source)
+    const calls = []
+    const summarize = async (input) => {
+      calls.push(input)
+      if (input.recompressPhase === undefined) return '超'.repeat(input.maxChars + 500)
+      if (input.recompressPhase === 'segment') return '段'.repeat(120)
+      return '合并后的短概要'
+    }
+    const r = await new TimelineCompressor(store, DEFAULT_CONFIG, summarize)
+      .recompressUnit(WID, 'day', BUCKET, { maxChars: 6000 })
+    assert.equal(r.reason, 'recompressed')
+    assert.equal(calls.filter((c) => c.recompressPhase === 'segment').length, 3)
+    assert.equal(calls.length, 5)
+    assert.ok(store.get(WID, id).body.length <= 6000)
+  })
+
+  test('字符硬切的长度边界：整段 body（含包装头）恰好到 maxChars 可以；多一字必须走分段而不是误报成功', async () => {
+    const header = '> 时间范围：2026-12-19 · 重压自 17336 字\n\n'
+    const fitting = 6000 - header.length
+    const exactSeed = await seed(makeBody(17_336))
+    let exactCalls = 0
+    const exact = await new TimelineCompressor(exactSeed.store, DEFAULT_CONFIG, async (input) => {
+      exactCalls += 1
+      return '短'.repeat(fitting) // LLM 正文恰好填满扣除包装头后的额度
+    }).recompressUnit(WID, 'day', BUCKET, { maxChars: 6000 })
+    assert.equal(exact.reason, 'recompressed')
+    assert.equal(exactCalls, 1, '完整 body 恰等于上限仍走快路')
+    assert.equal(exact.afterChars, 6000)
+    assert.equal(exactSeed.store.get(WID, exactSeed.id).body.length, 6000)
+
+    const overSeed = await seed(makeBody(17_336))
+    const phases = []
+    const over = await new TimelineCompressor(overSeed.store, DEFAULT_CONFIG, async (input) => {
+      phases.push(phaseOf(input))
+      if (input.recompressPhase === undefined) return '长'.repeat(fitting + 1) // ≤maxChars 的 LLM 原文，但加上头就超
+      if (input.recompressPhase === 'segment') return '段摘要'
+      return '合并后短概要'
+    }).recompressUnit(WID, 'day', BUCKET, { maxChars: 6000 })
+    assert.equal(over.reason, 'recompressed')
+    assert.deepEqual(phases.slice(0, 2), ['single', 'segment'], 'LLM 原文预算过了，但完整 body 超一字也不接受，自动走分段')
+    assert.ok(over.afterChars <= 6000)
+    assert.equal(overSeed.store.get(WID, overSeed.id).body, over.summary.body)
+  })
+
+  test('纯切分器：极限容量下不把增补平面字符（UTF-16 代理对）拆成两半', () => {
+    const source = '😀'.repeat(200) + 'x' + '😀'.repeat(80)
+    const parts = splitSummaryForRecompression(source, 101) // 奇数容量：若按 code unit 盲切就会拆对
+    assert.equal(parts.join(''), source, '仍然不丢不重')
+    assert.ok(parts.every((p) => p.length <= 101))
+    assert.ok(parts.every((p) => !/[\uD800-\uDBFF]$/.test(p) && !/^[\uDC00-\uDFFF]/.test(p)), '每段首尾都不是孤立代理项')
+  })
+
+  test('★★ LLM 合并仍超长：over-budget fail-closed，原文/修订一字不动、不落中间产物', async () => {
+    const source = makeBody(17_336)
+    const { store, id } = await seed(source)
+    let segmentCalls = 0
+    let mergeCalls = 0
+    const summarize = async (input) => {
+      if (input.recompressPhase === undefined) return '单'.repeat(input.maxChars + 1000)
+      if (input.recompressPhase === 'segment') {
+        segmentCalls += 1
+        return '段摘要'.repeat(30)
+      }
+      mergeCalls += 1
+      return '长'.repeat(6500) // 超过 maxChars 6000，也超过扣掉包装头后的内容预算
+    }
+    const r = await new TimelineCompressor(store, DEFAULT_CONFIG, summarize)
+      .recompressUnit(WID, 'day', BUCKET, { maxChars: 6000 })
+    assert.equal(r.skipped, true)
+    assert.equal(r.reason, 'over-budget')
+    assert.equal(r.beforeChars, 17_336)
+    assert.equal(r.afterChars, 6500)
+    assert.ok(segmentCalls >= 2)
+    assert.equal(mergeCalls, 1, '合并只尝试一次，不递归重试')
+    const after = store.get(WID, id)
+    assert.equal(after.body, source, '正文连一个字符都没变')
+    assert.equal(after.revisions, undefined, '失败不留修订')
+    assert.equal(store.list(WID, { includeArchive: true }).length, 1, '没有中间摘要落库')
+  })
+
+  test('★★ 分段途中他方并发改动（即使改成同长度）：raced，立即让位且不再合并/覆盖', async () => {
+    const source = makeBody(17_336)
+    const { store, id } = await seed(source)
+    const external = '外'.repeat(source.length)
+    let calls = 0
+    const summarize = async (input) => {
+      calls += 1
+      if (input.recompressPhase === undefined) return '单'.repeat(input.maxChars + 1000)
+      assert.equal(input.recompressPhase, 'segment')
+      // 模拟另一进程/实例在这次 LLM 往返期间直接改了同一条目：长度恰与原文相同。
+      await store.update(WID, id, { body: external })
+      return '这一段本来可以用了'
+    }
+    const r = await new TimelineCompressor(store, DEFAULT_CONFIG, summarize)
+      .recompressUnit(WID, 'day', BUCKET, { maxChars: 6000 })
+    assert.equal(r.skipped, true)
+    assert.equal(r.reason, 'raced')
+    assert.equal(r.summary.id, id)
+    assert.equal(r.afterChars, external.length)
+    assert.equal(calls, 2, '第一段返回后立刻发现改动 ⇒ 不调剩余分段、不调合并')
+    assert.equal(store.get(WID, id).body, external, '他方改动保留；旧重压结果不覆盖')
+    assert.equal(store.get(WID, id).revisions, undefined, '重压器自己未写入任何修订')
+  })
+
+  test('★ 合并调用期间并发改动：最后一个 await 后仍复核 raced，不写回已过时的结果', async () => {
+    const source = makeBody(17_336)
+    const { store, id } = await seed(source)
+    const external = '另'.repeat(source.length)
+    let segmentCalls = 0
+    let mergeCalls = 0
+    const summarize = async (input) => {
+      if (input.recompressPhase === undefined) return '单'.repeat(input.maxChars + 1000)
+      if (input.recompressPhase === 'segment') {
+        segmentCalls += 1
+        return '段摘要'
+      }
+      mergeCalls += 1
+      await store.update(WID, id, { body: external })
+      return '本来合格的合并结果'
+    }
+    const r = await new TimelineCompressor(store, DEFAULT_CONFIG, summarize)
+      .recompressUnit(WID, 'day', BUCKET, { maxChars: 6000 })
+    assert.equal(r.reason, 'raced')
+    assert.ok(segmentCalls >= 2)
+    assert.equal(mergeCalls, 1)
+    assert.equal(store.get(WID, id).body, external)
+    assert.equal(store.get(WID, id).revisions, undefined)
+  })
+
+  test('预算容不下包装头或切片超上界：not-compressible，不调用分段、不写库', async () => {
+    const source = '超'.repeat(17_336)
+    const a = await seed(source)
+    let callsA = 0
+    const tiny = await new TimelineCompressor(a.store, DEFAULT_CONFIG, async () => { callsA += 1; return '小' })
+      .recompressUnit(WID, 'day', BUCKET, { maxChars: 8 })
+    assert.equal(tiny.skipped, true)
+    assert.equal(tiny.reason, 'not-compressible')
+    assert.equal(callsA, 0, '连包装头都放不下，不白跑 LLM')
+    assert.equal(a.store.get(WID, a.id).body, source)
+
+    // 超过最多段数：只在快路尝试一次，随后拒绝，不无限分片/重试。
+    const huge = '超'.repeat(RECOMPRESS_SEGMENT_INPUT_CHARS * MAX_RECOMPRESS_SEGMENTS + 1)
+    const b = await seed(huge)
+    let callsB = 0
+    const tooMany = await new TimelineCompressor(b.store, DEFAULT_CONFIG, async (input) => {
+      callsB += 1
+      return '长'.repeat(input.maxChars + 1000)
+    }).recompressUnit(WID, 'day', BUCKET, { maxChars: 6000 })
+    assert.equal(tooMany.skipped, true)
+    assert.equal(tooMany.reason, 'not-compressible')
+    assert.equal(callsB, 1, '超过 24 段上界：只走过快路那一次')
+    assert.equal(b.store.get(WID, b.id).body, huge, '原文未动')
   })
 })
 

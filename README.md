@@ -11,7 +11,7 @@
 # dsh-agent-memory
 
 <p align="center">
-  <a href="https://github.com/jonah791/dsh-agent-memory"><img src="https://img.shields.io/badge/version-0.32.2-blue" alt="version"></a>
+  <a href="https://github.com/jonah791/dsh-agent-memory"><img src="https://img.shields.io/badge/version-0.32.3-blue" alt="version"></a>
   <img src="https://img.shields.io/badge/License-MIT-green" alt="license">
   <img src="https://img.shields.io/badge/TypeScript-3178C6" alt="TypeScript">
   <!-- tests 徽章刻意不带数字：精确条数由 `npm test` 输出，写死在这里的数码第二天就过期，
@@ -51,7 +51,7 @@
 | `memory_audit` | **价值体检（v0.6 · 只读提案器）**：四档提案 `KEEP` / `DEMOTE` / `ARCHIVE` / `REVIEW` + 证据行 + 按层级聚合的体量视图。判据序：承重（被概要 `archiveRef` 引用）＞ 新（≤ `keep_recent_days`）＞ 未引用且老且无溯源（归档候选）＞ 未引用且体量大（可降级）＞ 小体量兜底。**不归档、不删除、不刷新 `accessedAt`**；分数是序数（权重为启发式先验，非拟合值） |
 | `memory_version` | 插件版本 + 构建时刻（**动态**读 `package.json` 与产物 mtime，用于 HMR 验证） |
 | `memory_check` | 「待沉淀建议」——**当前恒返回空数组**（通道 B 未接线，工具描述已如实声明） |
-| `memory_recompress` | **概要重压出口（v0.11）**：正文超预算（`summary_max_chars`）的概要条目，用**它自己的正文**再压一次并**整体替换**（旧版进 `revisions` 可回溯）。只对 `kind=summary` 且 `level`/`bucket` 齐全的条目有效；已在预算内则跳过（不白跑一次 LLM）。**与常规时间压缩的分工**：常规压缩「已存在即跳过」，本工具正是那个幂等结果的**显式出口** |
+| `memory_recompress` | **概要重压出口（v0.11）**：先用概要自己的正文整篇重压一次（快路）；产出仍超预算时，自动按 Markdown 标题/段落/换行/字符切成**有界片段**（每段原文 ≤6000 字、最多 24 段），逐段压缩后合并。**最终完整正文（含包装头）≤`maxChars` 才整体替换**，并把旧正文推入 `revisions`；中间产出超长、不可压缩或并发改动均 fail-closed，原文不动。只对 `kind=summary` 且 `level`/`bucket` 齐全的条目有效，已在预算内跳过。**与常规时间压缩的分工**：常规压缩「已存在即跳过」，本工具正是那个幂等结果的**显式出口** |
 | `memory_review_mark` | **体检裁决留痕（v0.11）**：给一条体检候选打「已裁决」标记 ⇒ `memory_audit` 不再把它当待办反复报（归 `KEEP`）。**只写侧车、绝不改条目**（不刷新 `accessedAt`/`updatedAt`）；标记只对打标那一刻的版本有效——条目再变动即自动回到常规分档 |
 | `memory_supersede` | **v0.24 替代关系的唯一写入口**：`id`（新）+ `supersedes[]`（旧，必填非空）+ 可选 `validAfter` / `overwrite`。一次调用写**两侧**（新条目 `.supersedes` ⊇ 旧 id；每个旧条目 `.supersededBy = 新 id`）——只写一侧会让审计查不到反向关系，故 `update` 刻意不暴露这两个字段。**旧条目不删不归档**（保留原值作对照），recall 里只打「⚠ 已过时 → 被 `<id前8位>` 替代」；**只留一层**（A→B→C 各记一格，不递归展开祖先）。fail-loud：id 不存在 / 自引用（**常见成因是新旧同标题 ⇒ `remember` 已把它们合并成一条**）/ 旧条目已被别的条目替代过（二次替代需显式 `overwrite: true`；已是本次目标则幂等跳过） |
 | `memory_link` | **v0.28 写一条类型化关系**（边是独立资源，新表 `relations`；方案 §4.4）：十种类型（属于/关联/支持/反驳/来源于/派生自/取代/参与/使用/依赖）× 四件元数据（`provenance` 必填 / `validFrom`·`validTo` / `confidence` 无默认值 / 方向由类型定义）。幂等按 `(type, from, to)` 的**有效**边判重——已退役的同类边不算重复（再一次成立是新的历史段，不抹旧边的 `validTo`）。`supersedes` 不由本工具写（唯一入口 `memory_supersede`） |

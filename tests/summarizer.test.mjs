@@ -53,6 +53,28 @@ test('buildSummaryPrompt(recompress)：必须换文案、不注入周记模板',
   assert.ok(p.includes('正文不超过 4000 字'), 'input.maxChars 优先于函数参数缺省')
 })
 
+test('buildSummaryPrompt(recompress 分段/合并)：两阶段各有明确输入语义，不把分段摘要当原始条目', () => {
+  const segment = buildSummaryPrompt(makeInput({
+    mode: 'recompress', recompressPhase: 'segment', maxChars: 900, weeklyTemplate: '【周记模板】应被忽略',
+  }))
+  assert.ok(segment.includes('一个分段原文'))
+  assert.ok(segment.includes('不要补写片段没有给出的内容'))
+  assert.ok(segment.includes('待重压的片段：'))
+  assert.ok(segment.includes('正文不超过 900 字'))
+  assert.ok(!segment.includes('原始记忆条目'))
+  assert.ok(!segment.includes('【周记模板】应被忽略'))
+
+  const merge = buildSummaryPrompt(makeInput({
+    mode: 'recompress', recompressPhase: 'merge', maxChars: 1600, weeklyTemplate: '【周记模板】应被忽略',
+  }))
+  assert.ok(merge.includes('2 份摘要'), '合并步的份数来自实际分段摘要数')
+  assert.ok(merge.includes('不得只保留第一段'))
+  assert.ok(merge.includes('待合并的分段概要：'))
+  assert.ok(merge.includes('正文不超过 1600 字'))
+  assert.ok(!merge.includes('原始记忆条目'))
+  assert.ok(!merge.includes('【周记模板】应被忽略'))
+})
+
 /** fake ctx：只提供 llm.stream（async generator） */
 function fakeCtx(chunks) {
   return {
