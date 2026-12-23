@@ -16,6 +16,7 @@ import {
   previousBucketKey, bucketRange, bucketBelongsTo,
   findPendingCompressions, TimelineCompressor,
   splitSummaryForRecompression, RECOMPRESS_SEGMENT_INPUT_CHARS, MAX_RECOMPRESS_SEGMENTS,
+  RECOMPRESS_MERGE_RECOVERY_BUDGET_SHARE,
 } from '../lib/timeline.js'
 import { MemoryStore, memoryKey } from '../lib/store.js'
 import { DEFAULT_CONFIG } from '../lib/config.js'
@@ -288,11 +289,51 @@ describe('recompressUnit：有界分段、合并与 fail-closed', () => {
     assert.equal(r.beforeChars, 17_336)
     assert.equal(r.afterChars, 6500)
     assert.ok(segmentCalls >= 2)
-    assert.equal(mergeCalls, 1, '合并只尝试一次，不递归重试')
+    assert.equal(mergeCalls, 2, '首次合并超界后只做一次收紧重试，不递归')
     const after = store.get(WID, id)
     assert.equal(after.body, source, '正文连一个字符都没变')
     assert.equal(after.revisions, undefined, '失败不留修订')
     assert.equal(store.list(WID, { includeArchive: true }).length, 1, '没有中间摘要落库')
+  })
+
+  test('★★ 首次合并超界 → 同一批段摘要收紧到 70% 只再试一次；第二次达标则正常整体替换', async () => {
+    const source = makeBody(17_336)
+    const { store, id } = await seed(source)
+    const merges = []
+    const summarize = async (input) => {
+      if (input.recompressPhase === undefined) return '单'.repeat(input.maxChars + 1000)
+      if (input.recompressPhase === 'segment') return '段摘要'.repeat(30)
+      merges.push(input.maxChars)
+      if (merges.length === 1) return '超'.repeat(6100)
+      return '收紧后合格的最终概要。'
+    }
+    const r = await new TimelineCompressor(store, DEFAULT_CONFIG, summarize)
+      .recompressUnit(WID, 'day', BUCKET, { maxChars: 6000 })
+    const contentBudget = 6000 - '> 时间范围：2026-12-19 · 重压自 17336 字\n\n'.length
+    assert.equal(r.reason, 'recompressed')
+    assert.equal(r.skipped, false)
+    assert.deepEqual(merges, [
+      Math.floor(contentBudget * 0.95),
+      Math.floor(contentBudget * RECOMPRESS_MERGE_RECOVERY_BUDGET_SHARE),
+    ], '先 95%，仅超界时收紧到 70%；不是无限重试或原参数重抽')
+    const after = store.get(WID, id)
+    assert.ok(after.body.endsWith('收紧后合格的最终概要。'))
+    assert.ok(after.body.length <= 6000)
+    assert.equal(after.revisions?.length, 1)
+    assert.equal(after.revisions?.[0].prevBody, source)
+  })
+
+  test('首次合并恰好合格 / 收紧重试无更小空间：不触发无意义重试', async () => {
+    const { store } = await seed(makeBody(17_336))
+    let mergeCalls = 0
+    const r = await new TimelineCompressor(store, DEFAULT_CONFIG, async (input) => {
+      if (input.recompressPhase === undefined) return '单'.repeat(input.maxChars + 100)
+      if (input.recompressPhase === 'segment') return '段摘要'
+      mergeCalls += 1
+      return '刚'.repeat(input.maxChars)
+    }).recompressUnit(WID, 'day', BUCKET, { maxChars: 6000 })
+    assert.equal(r.reason, 'recompressed')
+    assert.equal(mergeCalls, 1, '首次恰好压线合格就不重试')
   })
 
   test('★★ 分段途中他方并发改动（即使改成同长度）：raced，立即让位且不再合并/覆盖', async () => {

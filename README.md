@@ -11,7 +11,7 @@
 # dsh-agent-memory
 
 <p align="center">
-  <a href="https://github.com/jonah791/dsh-agent-memory"><img src="https://img.shields.io/badge/version-0.32.3-blue" alt="version"></a>
+<a href="https://github.com/jonah791/dsh-agent-memory"><img src="https://img.shields.io/badge/version-0.32.4-blue" alt="version"></a>
   <img src="https://img.shields.io/badge/License-MIT-green" alt="license">
   <img src="https://img.shields.io/badge/TypeScript-3178C6" alt="TypeScript">
   <!-- tests 徽章刻意不带数字：精确条数由 `npm test` 输出，写死在这里的数码第二天就过期，
@@ -103,7 +103,7 @@
     - id: agent-memory
       name: dsh-agent-memory
       config:
-        maxTokens: 16000          # 总结路由的 token 上限
+        maxTokens: 32000          # 总结路由的 token 上限（触顶时仅恢复一次：翻倍，封顶 100000）
         compressIntervalMinutes: 360
 ```
 
@@ -119,7 +119,7 @@
 |----|------|------|
 | `provider` | `''` | 总结用 provider；空 = 跟随会话当前路由 |
 | `model` | `''` | 总结用 model；空 = 跟随会话当前路由 |
-| `maxTokens` | 未设（`summarizer.ts` 的 `DEFAULT_MAX_TOKENS = 16000`） | 总结输出上限；宿主实配 `16000` |
+| `maxTokens` | 未设（`DEFAULT_MAX_TOKENS = 32000`） | 总结输出上限（含内部推理）；首次 MAX_TOKENS 只重试一次、预算翻倍且封顶 `100000`，仍触顶或仍超字符预算即失败关闭 |
 | `compressIntervalMinutes` | `360` | 周期补压间隔（分钟）；`0` = 禁用 |
 | `compressInitialDelaySeconds` | `30` | 启动延迟首跑（秒）——用于回填历史缺口 |
 

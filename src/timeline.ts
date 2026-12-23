@@ -131,8 +131,9 @@ export const DEFAULT_RECOMPRESS_MAX_CHARS = 4000
  * 背景：默认预算 4000 时，17,336 字日概要两次单次重压产出 8,868 / 17,242 字，
  * 只能 fail-closed。这里给「单次快路失败」一条有界退路，不改变快路参数，也不把成本变成无限重试：
  * - 每段原文 ≤ 6000 字（按 Markdown 标题/段落/行/硬字符逐级切）；
- * - 最多 24 段；连单次快路在内 LLM 调用上界 = 1 + 24 + 1 = 26 次；
- * - 各段合起来只请求内容预算的 75%，合并请求 95%——留出模型「贴预算交卷」的余量；
+ * - 最多 24 段；连快路在内总结调用上界 = 1 + 24 + 1 = 26 次，合并超界时只加一次收紧重试（27 次）；
+ *   每次总结内部若遇到 MAX_TOKENS，另由 summarizer 至多恢复一次（传输尝试最多加倍，仍失败即抛）；
+ * - 各段合起来只请求内容预算的 75%，合并首次请求 95%、仍超界时收紧到 70% 再试一次——留出模型超写的余量；
  * - 中间产物总长硬闸 = 内容预算的 2 倍；单段已超过完整内容预算、或累计越界即 fail-closed。
  *
  * 字符口径：**maxChars 约束落库后的整条 body**（含更新时间范围/原长的包装头），不是只约束 LLM 原文。
@@ -142,6 +143,8 @@ export const RECOMPRESS_SEGMENT_INPUT_CHARS = 6000
 export const MAX_RECOMPRESS_SEGMENTS = 24
 export const RECOMPRESS_SEGMENT_BUDGET_SHARE = 0.75
 export const RECOMPRESS_MERGE_BUDGET_SHARE = 0.95
+/** 合并仍超界时的唯一一次收紧重试所请求的正文比例（timeline 层总结调用上界因此为 1 + 24 + 2 = 27）。 */
+export const RECOMPRESS_MERGE_RECOVERY_BUDGET_SHARE = 0.7
 export const RECOMPRESS_INTERMEDIATE_BUDGET_FACTOR = 2
 
 /**
@@ -710,20 +713,37 @@ ${text}`,
     }
 
     const mergeRequest = Math.max(1, Math.floor(contentBudget * RECOMPRESS_MERGE_BUDGET_SHARE))
-    const raw = await this.summarize({
-      entries: segmentEntries,
-      level,
-      bucket,
-      range,
-      maxChars: mergeRequest,
-      mode: 'recompress',
-      recompressPhase: 'merge',
-    })
-    const racedAfterMerge = this.racedRecompression(scope, existing)
-    if (racedAfterMerge !== null) return racedAfterMerge
-    const merged = raw.trim()
+    const mergeOnce = async (maxChars: number): Promise<{ merged: string; raced: RecompressResult | null }> => {
+      const raw = await this.summarize({
+        entries: segmentEntries,
+        level,
+        bucket,
+        range,
+        maxChars,
+        mode: 'recompress',
+        recompressPhase: 'merge',
+      })
+      const raced = this.racedRecompression(scope, existing)
+      return { merged: raced === null ? raw.trim() : '', raced }
+    }
+    // 第一次按 95% 请求；模型输出仍超内容预算时，用同一批段摘要把请求收紧到 70%
+    // 再试**一次**，给「贴预算交卷」留出余量。首次合格不触发；第二次仍超一字节即失败关闭。
+    let attempt = await mergeOnce(mergeRequest)
+    if (attempt.raced !== null) return attempt.raced
+    let merged = attempt.merged
     if (merged.length === 0) {
       throw new Error(`概要重压失败：${level} ${bucket} 合并产出为空`)
+    }
+    if (merged.length > contentBudget) {
+      const recoveryRequest = Math.max(1, Math.floor(contentBudget * RECOMPRESS_MERGE_RECOVERY_BUDGET_SHARE))
+      if (recoveryRequest < mergeRequest) {
+        attempt = await mergeOnce(recoveryRequest)
+        if (attempt.raced !== null) return attempt.raced
+        merged = attempt.merged
+        if (merged.length === 0) {
+          throw new Error(`概要重压失败：${level} ${bucket} 合并重试产出为空`)
+        }
+      }
     }
     // 最终闸：合并输出 + 包装头必须 ≤ maxChars（contentBudget 已扣除头长）。超一字也不落盘。
     if (merged.length > contentBudget) {

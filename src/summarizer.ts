@@ -3,7 +3,7 @@
  *
  * 记忆压缩走 summarizeWithLlm 模式（参考 dsh-agent-compact/src/summarizer.ts）：
  * - ctx.llm.stream() 直调（不打断 agent 当前轮次、不依赖 KV cache——输入是文本可控的记忆条目）
- * - BlockAssembler 增量组装 + finishError 失败映射（error/aborted/max-tokens fail closed）
+ * - BlockAssembler 增量组装 + finishError 失败映射（error/aborted 原样抛；max-tokens 仅限一次加倍预算重试）
  * - text-only 投影（拒绝图像输出）+ usage 透传
  *
  * 路由解析（与 compact 一致的三级回退）：
@@ -26,7 +26,7 @@ declare module '@deepseek-ai/dsh-llm' {
   }
 }
 
-/** 直调配置：provider/model 均可留空走会话路由；maxTokens 缺省 2000 */
+/** 直调配置：provider/model 均可留空走会话路由；maxTokens 缺省 32000 */
 export interface SummarizerConfig {
   /** 显式 provider 路由；空字符串 = 跟随会话当前路由 */
   provider: string
@@ -48,9 +48,11 @@ export interface MemorySummaryResult {
   usage?: TokenUsage
 }
 
-/** 输出 token 缺省上限（v0.3 从 2000 提到 8000：历史缺口补压原料量大，2000 常触发 MAX_TOKENS fail-closed；
- *  v0.4 2026-09-04 主人指示拉高：周补压原料仍超 8000（今日大量记忆），提到 16000——当前模型 contextWindow 100 万，16k 输出安全） */
-const DEFAULT_MAX_TOKENS = 16000
+/** 输出 token 缺省上限（与宿主实际配置 32000 对齐；2026-12-23 真实概要分段复放证明
+ *  16000 会被内部推理耗尽，正文 0 字即 MAX_TOKENS，并非内容太长）。 */
+const DEFAULT_MAX_TOKENS = 32000
+/** MAX_TOKENS 恢复的绝对上限：一次翻倍不得越过它（模型上下文窗口不等于输出窗口）。 */
+export const MAX_SUMMARY_TOKEN_RETRY_CAP = 100000
 
 /**
  * 概要正文缺省长度上限（**字符**，v0.8.1）——提示词里的硬约束。
@@ -67,7 +69,7 @@ const DEFAULT_MAX_TOKENS = 16000
  * 即「预算 → 产出」近似 **1:1**。要产出落在 `audit.summary_max_chars(6000)` 之内，
  * 预算就该设 ~4000（留出模型超写的余量）。
  * ⇒ 4000 与 `timeline.DEFAULT_RECOMPRESS_MAX_CHARS(4000)` 取齐：**首压与重压同一把尺子**。
- * token 侧仍安全：4000 字 ≈ 6,000 token ≪ 16,000 上限。
+ * token 侧仍安全：4000 字 ≈ 6,000 token ≪ 32,000 缺省上限。
  */
 export const DEFAULT_SUMMARY_MAX_CHARS = 4000
 
@@ -181,42 +183,61 @@ export async function summarizeEntries(
   const prompt = buildSummaryPrompt(input, config.summaryMaxChars ?? DEFAULT_SUMMARY_MAX_CHARS)
   const effectiveSessionId = sessionId ?? agent?.session?.id
 
-  const assembler = new BlockAssembler()
   const messages: Message[] = [
     createUserMessage({
       content: [{ type: 'text', text: prompt }],
       source: { kind: 'dsh-agent-memory' },
     }),
   ]
-  const options: GenerateOptions = {
-    provider: target.provider,
-    model: target.model,
-    messages,
-    maxTokens: config.maxTokens ?? DEFAULT_MAX_TOKENS,
-    purpose: 'compaction',
-    ...(signal === undefined ? {} : { signal }),
-    // 零回归：会话 id 缺失时**不加该键**（options 形状与 v0.8.0 逐字段一致）
-    ...(effectiveSessionId === undefined || effectiveSessionId === ''
-      ? {}
-      : { sessionId: effectiveSessionId }),
-  }
-  for await (const chunk of ctx.llm.stream(options)) assembler.push(chunk)
+  // 输出 token 上限同时容纳米额正文与模型的内部推理。真实概要复放（2026-12-23）
+  // 在分段步骤两次触顶：一次已有 984 字正文，一次正文 0 字而 outputTokens=16000。
+  // 这只说明「本次预算被推理耗尽」，不等于内容不合格。故对 MAX_TOKENS **至多放手一次**
+  // （预算翻倍，封顶 100000）；其余 finish 原因仍原样抛，第二次仍触顶也照常失败关闭。
+  // 不接受被截断的半成品：恢复尝试必须重新完整收尾。上限只影响能否说完，绝不影响末尾的字数硬闸。
+  const baseMaxTokens = config.maxTokens ?? DEFAULT_MAX_TOKENS
+  let attemptMaxTokens = baseMaxTokens
+  for (let attempt = 1; ; attempt += 1) {
+    const assembler = new BlockAssembler()
+    // 生成选项与原先逐字段一致；跨包解析在重试循环里把 purpose 泛化为 never，故显式回到
+    // 原声明类型 GenerateOptions（不改变运行时字段）。
+    const options = {
+      provider: target.provider,
+      model: target.model,
+      messages,
+      maxTokens: attemptMaxTokens,
+      purpose: 'compaction',
+      ...(signal === undefined ? {} : { signal }),
+      // 零回归：会话 id 缺失时**不加该键**（options 形状与 v0.8.0 逐字段一致）
+      ...(effectiveSessionId === undefined || effectiveSessionId === ''
+        ? {}
+        : { sessionId: effectiveSessionId }),
+    } as unknown as GenerateOptions
+    for await (const chunk of ctx.llm.stream(options)) assembler.push(chunk)
 
-  const error = finishError(assembler.finish, () =>
-    `已产出 ${partialChars(assembler.blocks())} 字符；usage=${JSON.stringify(assembler.usage ?? null)}`)
-  if (error !== undefined) throw error
+    const error = finishError(assembler.finish, () =>
+      `已产出 ${partialChars(assembler.blocks())} 字符；usage=${JSON.stringify(assembler.usage ?? null)}`)
+    if (error !== undefined) {
+      const code = (error as Error & { code?: string }).code
+      const nextMaxTokens = Math.min(attemptMaxTokens * 2, MAX_SUMMARY_TOKEN_RETRY_CAP)
+      if (code === 'MAX_TOKENS' && attempt === 1 && nextMaxTokens > attemptMaxTokens) {
+        attemptMaxTokens = nextMaxTokens
+        continue
+      }
+      throw error
+    }
 
-  const rawOutput = assembler.blocks()
-  const summary = summaryText(rawOutput)
-  if (summary.length === 0) {
-    throw new Error('记忆压缩：模型未产出任何文本概要')
-  }
-  return {
-    body: summary.map((block) => block.text).join('\n'),
-    provider: options.provider,
-    model: options.model,
-    maxTokens: options.maxTokens,
-    ...(assembler.usage === undefined ? {} : { usage: assembler.usage }),
+    const rawOutput = assembler.blocks()
+    const summary = summaryText(rawOutput)
+    if (summary.length === 0) {
+      throw new Error('记忆压缩：模型未产出任何文本概要')
+    }
+    return {
+      body: summary.map((block) => block.text).join('\n'),
+      provider: options.provider,
+      model: options.model,
+      maxTokens: attemptMaxTokens,
+      ...(assembler.usage === undefined ? {} : { usage: assembler.usage }),
+    }
   }
 }
 

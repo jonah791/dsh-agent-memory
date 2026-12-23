@@ -156,7 +156,7 @@ describe('summarizeEntries 直调全路径', () => {
     assert.equal(result.body, '本周完成了重构与缓存修复。')
     assert.equal(result.provider, 'deepseek')
     assert.equal(result.model, 'deepseek-chat')
-    assert.equal(result.maxTokens, 16000)   // v0.4（2026-09-04 主人指示）8000 → 16000；本断言曾滞后于实现（npm test 长期跑不起来，故未被发现）
+    assert.equal(result.maxTokens, 32000)   // 2026-12-23：与真实宿主配置对齐（原默认 16000 在真实概要分段时两次 MAX_TOKENS）
     assert.deepEqual(result.usage, { inputTokens: 100, outputTokens: 20 })
   })
 
@@ -164,6 +164,84 @@ describe('summarizeEntries 直调全路径', () => {
     const ctx = fakeCtx(textStream('概要'))
     const result = await summarizeEntries(ctx, { provider: 'deepseek', model: 'deepseek-chat', maxTokens: 500 }, makeInput())
     assert.equal(result.maxTokens, 500)
+  })
+
+  test('MAX_TOKENS 只恢复一次：预算翻倍且必须完整收尾后才接受正文', async () => {
+    const seen = []
+    let call = 0
+    const ctx = {
+      llm: {
+        stream: async function* (options) {
+          seen.push(options.maxTokens)
+          call += 1
+          if (call === 1) {
+            yield { type: 'text-delta', index: 0, text: '被截断的草稿不能当成品' }
+            yield { type: 'usage', usage: { inputTokens: 1000, outputTokens: 32000 } }
+            yield { type: 'finish', reason: { kind: 'max-tokens' } }
+            return
+          }
+          for (const chunk of textStream('第二次完整交付的概要')) yield chunk
+        },
+      },
+    }
+    const result = await summarizeEntries(ctx, { provider: 'p', model: 'm' }, makeInput())
+    assert.deepEqual(seen, [32000, 64000], '默认 32000 → 只恢复一次到 64000')
+    assert.equal(result.body, '第二次完整交付的概要', '只接受第二次完整 stop 的正文，不拼接截断草稿')
+    assert.equal(result.maxTokens, 64000)
+    assert.equal(call, 2)
+  })
+
+  test('MAX_TOKENS 连续两次仍失败关闭：恰好两次调用，不把半成品返回', async () => {
+    const seen = []
+    const ctx = {
+      llm: {
+        stream: async function* (options) {
+          seen.push(options.maxTokens)
+          yield { type: 'text-delta', index: 0, text: '半成品' }
+          yield { type: 'finish', reason: { kind: 'max-tokens' } }
+        },
+      },
+    }
+    await assert.rejects(
+      () => summarizeEntries(ctx, { provider: 'p', model: 'm', maxTokens: 16000 }, makeInput()),
+      (err) => err.code === 'MAX_TOKENS',
+    )
+    assert.deepEqual(seen, [16000, 32000], '只翻倍一次，没有第三次')
+  })
+
+  test('MAX_TOKENS 恢复预算封顶 100000；其他失败且只调用一次', async () => {
+    const seen = []
+    const ctx = {
+      llm: {
+        stream: async function* (options) {
+          seen.push(options.maxTokens)
+          yield { type: 'finish', reason: { kind: 'error', failure: { message: 'rate limited', code: 'RATE_LIMIT' } } }
+        },
+      },
+    }
+    await assert.rejects(
+      () => summarizeEntries(ctx, { provider: 'p', model: 'm', maxTokens: 80000 }, makeInput()),
+      (err) => err.code === 'RATE_LIMIT',
+    )
+    assert.deepEqual(seen, [80000], '非触顶错误不消耗恢复额度')
+
+    let calls = 0
+    const capCtx = {
+      llm: {
+        stream: async function* (options) {
+          seen.push(options.maxTokens)
+          calls += 1
+          if (calls === 1) {
+            yield { type: 'finish', reason: { kind: 'max-tokens' } }
+            return
+          }
+          for (const chunk of textStream('完整')) yield chunk
+        },
+      },
+    }
+    const result = await summarizeEntries(capCtx, { provider: 'p', model: 'm', maxTokens: 80000 }, makeInput())
+    assert.deepEqual(seen, [80000, 80000, 100000], '错误路径一次；触顶路径从 80000 只升到封顶 100000')
+    assert.equal(result.maxTokens, 100000)
   })
 
   test('多文本块按序拼接', async () => {
