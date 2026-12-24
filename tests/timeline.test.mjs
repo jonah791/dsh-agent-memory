@@ -17,9 +17,11 @@ import {
   findPendingCompressions, TimelineCompressor,
   splitSummaryForRecompression, RECOMPRESS_SEGMENT_INPUT_CHARS, MAX_RECOMPRESS_SEGMENTS,
   RECOMPRESS_MERGE_RECOVERY_BUDGET_SHARE,
+  deterministicRecompressionExcerpt,
 } from '../lib/timeline.js'
 import { MemoryStore, memoryKey } from '../lib/store.js'
 import { DEFAULT_CONFIG } from '../lib/config.js'
+import { createMemoryTools } from '../lib/tools.js'
 
 /** 内存 mock kv（与 store.test.mjs 同款，写路径可断言） */
 class MemoryKv {
@@ -268,7 +270,50 @@ describe('recompressUnit：有界分段、合并与 fail-closed', () => {
     assert.ok(parts.every((p) => !/[\uD800-\uDBFF]$/.test(p) && !/^[\uDC00-\uDFFF]/.test(p)), '每段首尾都不是孤立代理项')
   })
 
-  test('★★ LLM 合并仍超长：over-budget fail-closed，原文/修订一字不动、不落中间产物', async () => {
+  test('确定性节选器：总长≤预算、保留原稿开头+结尾、省略字数诚实且声明非模型重写', () => {
+    const section = (i) => `## 第${i}节\n- ` + '事实与数字。'.repeat(25) + '\n\n'
+    const draft = Array.from({ length: 20 }, (_, i) => section(i + 1)).join('')
+    const budget = 900
+    const excerpt = deterministicRecompressionExcerpt(draft, budget)
+    assert.notEqual(excerpt, null)
+    assert.ok(excerpt.text.length <= budget, `整段含声明必须 ≤${budget}，实测 ${excerpt.text.length}`)
+    const noticeEnd = excerpt.text.indexOf('\n\n')
+    const gapAt = excerpt.text.indexOf('\n\n……\n\n', noticeEnd)
+    assert.ok(noticeEnd > 0 && gapAt > noticeEnd)
+    const notice = excerpt.text.slice(0, noticeEnd)
+    const head = excerpt.text.slice(noticeEnd + 2, gapAt)
+    const tail = excerpt.text.slice(gapAt + '\n\n……\n\n'.length)
+    assert.match(notice, /^> 长度保底节选（非模型重写）：/)
+    const omitted = Number(/省略其余 (\d+) 字/.exec(notice)?.[1])
+    assert.equal(omitted, excerpt.omittedChars)
+    assert.equal(draft.startsWith(head), true, '开头片段必须逐字来自原稿')
+    assert.equal(draft.endsWith(tail), true, '结尾片段必须逐字来自原稿')
+    assert.equal(head.length + tail.length, excerpt.keptChars)
+    assert.equal(excerpt.keptChars + excerpt.omittedChars, draft.length, '未保留的字符全部计入省略数')
+    assert.ok(head.endsWith('。'), '优先停在完整段落/句末，而非半个词')
+    assert.equal(deterministicRecompressionExcerpt(draft, draft.length).omittedChars, 0, '预算内原样返回')
+    assert.equal(deterministicRecompressionExcerpt(draft, 1), null, '连声明都容不下时拒绝而不是无声截断')
+  })
+
+  test('确定性节选器：连续增补平面字符被硬切时也不产生孤立代理项', () => {
+    const draft = '😀'.repeat(500)
+    const excerpt = deterministicRecompressionExcerpt(draft, 300)
+    assert.notEqual(excerpt, null)
+    assert.ok(excerpt.text.length <= 300)
+    const noticeEnd = excerpt.text.indexOf('\n\n')
+    const gap = '\n\n……\n\n'
+    const gapAt = excerpt.text.indexOf(gap, noticeEnd)
+    const head = excerpt.text.slice(noticeEnd + 2, gapAt)
+    const tail = excerpt.text.slice(gapAt + gap.length)
+    assert.ok(head.length > 0 && tail.length > 0)
+    const lastHead = head.charCodeAt(head.length - 1)
+    const firstTail = tail.charCodeAt(0)
+    assert.equal(lastHead >= 0xd800 && lastHead <= 0xdbff, false, '开头不能以孤立高代理项结尾')
+    assert.equal(firstTail >= 0xdc00 && firstTail <= 0xdfff, false, '结尾不能以孤立低代理项开头')
+    assert.equal(excerpt.keptChars + excerpt.omittedChars, draft.length)
+  })
+
+  test('★★ 两次模型合并仍超长：确定性节选最短合并稿的开头+结尾并显式标注非模型重写，完整旧文入修订', async () => {
     const source = makeBody(17_336)
     const { store, id } = await seed(source)
     let segmentCalls = 0
@@ -280,20 +325,79 @@ describe('recompressUnit：有界分段、合并与 fail-closed', () => {
         return '段摘要'.repeat(30)
       }
       mergeCalls += 1
-      return '长'.repeat(6500) // 超过 maxChars 6000，也超过扣掉包装头后的内容预算
+      // 两次都超过 maxChars 6000：第二次甚至更长。只能拿较短的完整模型稿做有标记的确定性节选。
+      return mergeCalls === 1 ? '甲'.repeat(6500) : '乙'.repeat(8000)
     }
     const r = await new TimelineCompressor(store, DEFAULT_CONFIG, summarize)
       .recompressUnit(WID, 'day', BUCKET, { maxChars: 6000 })
+    assert.equal(r.skipped, false)
+    assert.equal(r.reason, 'recompressed-excerpt', '成功也必须是单独原因，不能冒充模型重压成功')
+    assert.equal(r.beforeChars, 17_336)
+    assert.ok(segmentCalls >= 2)
+    assert.equal(mergeCalls, 2, '首次合并超界后只做一次收紧重试，不递归')
+    assert.ok(r.afterChars <= 6000, `完整落库正文必须 ≤6000，实测 ${r.afterChars}`)
+    const after = store.get(WID, id)
+    assert.equal(after.body.length, r.afterChars)
+    assert.ok(after.body.startsWith('> 时间范围：2026-12-19 · 重压自 17336 字\n\n'))
+    assert.match(after.body, /长度保底节选（非模型重写）：合并稿仍超预算/, '必须对人明示不是模型重写')
+    assert.ok(after.body.includes('……'), '首尾之间保留可见缺口')
+    assert.ok(after.body.includes('甲'), '取两份超长稿中较短的第一份')
+    assert.equal(after.body.includes('乙'), false, '较长第二份不因为更新就覆盖更短候选')
+    assert.equal(after.revisions?.length, 1)
+    assert.equal(after.revisions[0].prevBody, source, '完整旧概要仍可回溯')
+    assert.match(after.revisions[0].reason, /memory_recompress/)
+    assert.match(after.revisions[0].reason, /确定性节选保底/)
+    assert.equal(store.list(WID, { includeArchive: true }).length, 1, '没有中间摘要落库')
+  })
+
+  test('★★ 预算连保底声明都容不下：over-budget fail-closed，原文/修订一字不动', async () => {
+    const source = makeBody(17_336)
+    const { store, id } = await seed(source)
+    const header = '> 时间范围：2026-12-19 · 重压自 17336 字\n\n'
+    let mergeCalls = 0
+    const summarize = async (input) => {
+      if (input.recompressPhase === undefined) return '单'.repeat(input.maxChars + 1000)
+      if (input.recompressPhase === 'segment') return '段摘要'
+      mergeCalls += 1
+      return '长'.repeat(6500)
+    }
+    const r = await new TimelineCompressor(store, DEFAULT_CONFIG, summarize)
+      .recompressUnit(WID, 'day', BUCKET, { maxChars: header.length + 60 })
     assert.equal(r.skipped, true)
     assert.equal(r.reason, 'over-budget')
     assert.equal(r.beforeChars, 17_336)
     assert.equal(r.afterChars, 6500)
-    assert.ok(segmentCalls >= 2)
-    assert.equal(mergeCalls, 2, '首次合并超界后只做一次收紧重试，不递归')
+    assert.equal(mergeCalls, 2)
     const after = store.get(WID, id)
     assert.equal(after.body, source, '正文连一个字符都没变')
     assert.equal(after.revisions, undefined, '失败不留修订')
     assert.equal(store.list(WID, { includeArchive: true }).length, 1, '没有中间摘要落库')
+  })
+
+  test('工具回执：确定性保底成功不得渲染成模型重压成功，且与普通成功可区分', async () => {
+    const store = new MemoryStore(new MemoryKv())
+    let seen
+    const tools = createMemoryTools({
+      store,
+      recompress: async (input) => {
+        seen = input
+        return { beforeChars: 20156, afterChars: 14967, skipped: false, note: 'recompressed-excerpt' }
+      },
+    })
+    const tool = tools.find((t) => t.name === 'memory_recompress')
+    assert.ok(tool !== undefined)
+    const fallbackValue = await tool.execute({ id: 'summary-id', maxChars: 15000 }, {})
+    assert.deepEqual(seen, { summaryId: 'summary-id', maxChars: 15000 })
+    const fallbackText = tool.output.render({}, fallbackValue)[0].text
+    assert.match(fallbackText, /已保底缩短（确定性节选，非模型重写）/)
+    assert.match(fallbackText, /省略中间/)
+    assert.match(fallbackText, /完整旧概要仍在 revisions/)
+    assert.equal(fallbackText.includes('已重压：'), false, '不得冒充模型重压成功')
+
+    const normalText = tool.output.render({}, {
+      beforeChars: 18726, afterChars: 5682, skipped: false, note: 'recompressed',
+    })[0].text
+    assert.match(normalText, /^已重压：/)
   })
 
   test('★★ 首次合并超界 → 同一批段摘要收紧到 70% 只再试一次；第二次达标则正常整体替换', async () => {

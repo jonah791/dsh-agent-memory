@@ -103,11 +103,14 @@ export interface RecompressResult {
   /** true = 本次未执行 */
   skipped: boolean
   /**
-   * 结果原因：recompressed | no-summary | within-budget |
-   * raced（他方已改动，让位不覆盖）| over-budget（产出仍超预算，fail-closed 不落盘）|
+   * 结果原因：recompressed | recompressed-excerpt | no-summary | within-budget |
+   * raced（他方已改动，让位不覆盖）| over-budget（产出仍超预算且无法诚实节选，fail-closed 不落盘）|
    * not-compressible（预算连包装头都容不下、切片超界或预算不足以分给各段，fail-closed）
+   *
+   * `recompressed-excerpt` 也是落库成功，但正文**不是模型重写**：模型合并稿仍超预算后，
+   * 确定性保留其开头与结尾、省略中间并显式标注；完整旧概要照常进入 revisions。
    */
-  reason: 'recompressed' | 'no-summary' | 'within-budget' | 'raced' | 'over-budget' | 'not-compressible'
+  reason: 'recompressed' | 'recompressed-excerpt' | 'no-summary' | 'within-budget' | 'raced' | 'over-budget' | 'not-compressible'
   /** 重压前正文长度（字符） */
   beforeChars: number
   /** 重压后正文长度（字符） */
@@ -146,6 +149,102 @@ export const RECOMPRESS_MERGE_BUDGET_SHARE = 0.95
 /** 合并仍超界时的唯一一次收紧重试所请求的正文比例（timeline 层总结调用上界因此为 1 + 24 + 2 = 27）。 */
 export const RECOMPRESS_MERGE_RECOVERY_BUDGET_SHARE = 0.7
 export const RECOMPRESS_INTERMEDIATE_BUDGET_FACTOR = 2
+/**
+ * 确定性保底节选保留的正文比例：开头 65% / 结尾 35%（**判断，不是拟合值**）。
+ * 开头容纳背景与主要结论，结尾容纳最新进展/下一步；不是语义排序，所以节选必须显式标注。
+ */
+export const RECOMPRESS_EXCERPT_HEAD_SHARE = 0.65
+/** 节选正文开头两段之间保留的可见缺口（省略内容不伪造、不粘接成原句）。 */
+const RECOMPRESS_EXCERPT_GAP = '\n\n……\n\n'
+
+/** 确定性节选回执：完整输入未落库，只在本次落库正文中保留其首尾声明的字符。 */
+export interface RecompressExcerpt {
+  text: string
+  keptChars: number
+  omittedChars: number
+}
+
+function recompressExcerptNotice(omittedChars: number): string {
+  return `> 长度保底节选（非模型重写）：合并稿仍超预算，确定性保留其部分原文，省略其余 ${omittedChars} 字；完整旧概要见本条修订。\n\n`
+}
+
+/** 前缀截断：优先停在段落/换行/句末，须保留目标长度的至少六成，否则安全硬切。 */
+function excerptHead(text: string, limit: number): string {
+  if (limit <= 0) return ''
+  if (text.length <= limit) return text
+  const floor = Math.max(1, Math.floor(limit * 0.6))
+  const paragraph = text.lastIndexOf('\n\n', limit - 1)
+  if (paragraph >= floor) return text.slice(0, paragraph)
+  const line = text.lastIndexOf('\n', limit - 1)
+  if (line >= floor) return text.slice(0, line)
+  let cut = limit
+  for (let at = limit - 1; at >= floor; at -= 1) {
+    if ('。！？；'.includes(text[at]!)) {
+      cut = at + 1
+      break
+    }
+  }
+  // 不把 UTF-16 代理对拆成两半（孤立代理项写回 Markdown 没有意义）。
+  const high = text.charCodeAt(cut - 1)
+  const low = text.charCodeAt(cut)
+  if (high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff) cut -= 1
+  return cut > 0 ? text.slice(0, cut) : ''
+}
+
+/** 后缀截断：从头找到首个自然边界（不晚于允许起点的一半），否则安全硬切。 */
+function excerptTail(text: string, limit: number): string {
+  if (limit <= 0) return ''
+  if (text.length <= limit) return text
+  const targetStart = text.length - limit
+  const maxScan = Math.min(text.length - 1, targetStart + Math.floor(limit * 0.5))
+  let start = targetStart
+  for (let at = targetStart; at <= maxScan; at += 1) {
+    if ('。！？；\n'.includes(text[at]!)) {
+      start = at + 1
+      // 跳过换行/回车衔接的空白行，但保留缩进与 Markdown 标记。
+      while (start < text.length && (text[start] === '\n' || text[start] === '\r')) start += 1
+      break
+    }
+  }
+  const low = text.charCodeAt(start)
+  if (low >= 0xdc00 && low <= 0xdfff) start += 1
+  return start < text.length ? text.slice(start) : ''
+}
+
+/**
+ * 模型合并稿仍超预算时的**最后一道确定性保底**（纯函数）。
+ *
+ * 契约：
+ * - 不调用模型、不编造内容：保留 `draft` 原样的开头片段 + 可见缺口 + 原样的结尾片段；
+ * - 返回值整段 ≤ `contentBudget`，首行显式写明「非模型重写」与省略字数；不足以同时容纳
+ *   声明、缺口与至少一字符首尾内容时返回 null（调用方照旧 fail-closed，绝不落半段无声截断）；
+ * - 它不承诺语义选择质量（不做重要性排序）；价值是在有界失败后仍给出诚实、可核的短稿，
+ *   完整旧概要由 revisions 保留。普通成功路径（模型产出已合格）根本不进入此函数。
+ */
+export function deterministicRecompressionExcerpt(draft: string, contentBudget: number): RecompressExcerpt | null {
+  if (!Number.isFinite(contentBudget) || contentBudget < 1) {
+    throw new Error(`重压节选预算非法：${String(contentBudget)}`)
+  }
+  const budget = Math.floor(contentBudget)
+  if (draft.length === 0) return null
+  if (draft.length <= budget) return { text: draft, keptChars: draft.length, omittedChars: 0 }
+  // 用 draft.length 的数字位数估上界：实际省略数只会更短，通知绝不会因位数变化撑破预算。
+  const noticeReserve = recompressExcerptNotice(draft.length).length
+  const usable = budget - noticeReserve - RECOMPRESS_EXCERPT_GAP.length
+  if (usable < 2) return null
+  const headTarget = Math.max(1, Math.floor(usable * RECOMPRESS_EXCERPT_HEAD_SHARE))
+  const tailTarget = usable - headTarget
+  if (tailTarget < 1) return null
+  const head = excerptHead(draft, headTarget)
+  const tail = excerptTail(draft, tailTarget)
+  if (head.length === 0 || tail.length === 0) return null
+  const keptChars = head.length + tail.length
+  const omittedChars = draft.length - keptChars
+  if (omittedChars <= 0) throw new Error('重压节选内部错误：超预算稿被完整保留')
+  const text = `${recompressExcerptNotice(omittedChars)}${head}${RECOMPRESS_EXCERPT_GAP}${tail}`
+  if (text.length > budget) throw new Error(`重压节选内部错误：${text.length} > ${budget}`)
+  return { text, keptChars, omittedChars }
+}
 
 /**
  * 为重压切分原文（纯函数）：优先停在 Markdown 标题，其次空行/段落、换行，最后按字符硬切。
@@ -727,14 +826,18 @@ ${text}`,
       return { merged: raced === null ? raw.trim() : '', raced }
     }
     // 第一次按 95% 请求；模型输出仍超内容预算时，用同一批段摘要把请求收紧到 70%
-    // 再试**一次**，给「贴预算交卷」留出余量。首次合格不触发；第二次仍超一字节即失败关闭。
+    // 再试**一次**，给「贴预算交卷」留出余量。首次合格不触发。
+    // 两次都超时，不拿更大的输出当结果：选两份里较短的完整合并稿，走确定性节选保底。
+    // 保底仍需通过同一个内容预算（通知与首尾实际长度都计入），装不下声明就照旧失败关闭。
     let attempt = await mergeOnce(mergeRequest)
     if (attempt.raced !== null) return attempt.raced
     let merged = attempt.merged
     if (merged.length === 0) {
       throw new Error(`概要重压失败：${level} ${bucket} 合并产出为空`)
     }
+    const overlongDrafts: string[] = []
     if (merged.length > contentBudget) {
+      overlongDrafts.push(merged)
       const recoveryRequest = Math.max(1, Math.floor(contentBudget * RECOMPRESS_MERGE_RECOVERY_BUDGET_SHARE))
       if (recoveryRequest < mergeRequest) {
         attempt = await mergeOnce(recoveryRequest)
@@ -743,12 +846,25 @@ ${text}`,
         if (merged.length === 0) {
           throw new Error(`概要重压失败：${level} ${bucket} 合并重试产出为空`)
         }
+        if (merged.length > contentBudget) overlongDrafts.push(merged)
       }
     }
-    // 最终闸：合并输出 + 包装头必须 ≤ maxChars（contentBudget 已扣除头长）。超一字也不落盘。
     if (merged.length > contentBudget) {
-      return { summary: existing, skipped: true, reason: 'over-budget', beforeChars, afterChars: merged.length }
+      const shortest = overlongDrafts.reduce((a, b) => (a.length <= b.length ? a : b))
+      const excerpt = deterministicRecompressionExcerpt(shortest, contentBudget)
+      // 最终闸同样适用：正文 + 包装头必须 ≤ maxChars；通知都装不下就不落盘，绝不无声截断。
+      if (excerpt === null) {
+        return { summary: existing, skipped: true, reason: 'over-budget', beforeChars, afterChars: shortest.length }
+      }
+      return this.commitRecompression(
+        scope,
+        existing,
+        beforeChars,
+        `${header}${excerpt.text}`,
+        'recompressed-excerpt',
+      )
     }
+    // 最终闸：模型合并输出 + 包装头必须 ≤ maxChars（contentBudget 已扣除头长）。
     return this.commitRecompression(scope, existing, beforeChars, `${header}${merged}`)
   }
 
@@ -774,15 +890,23 @@ ${text}`,
     existing: Entry,
     beforeChars: number,
     body: string,
+    reason: 'recompressed' | 'recompressed-excerpt' = 'recompressed',
   ): Promise<RecompressResult> {
     const updated = await this.store.update(scope, existing.id, {
       body,
-      revisions: pushRevision(existing, 'replace', undefined, 'memory_recompress：自动重压并整体替换'),
+      revisions: pushRevision(
+        existing,
+        'replace',
+        undefined,
+        reason === 'recompressed-excerpt'
+          ? 'memory_recompress：自动合并仍超预算，确定性节选保底并整体替换（非模型重写）'
+          : 'memory_recompress：自动重压并整体替换',
+      ),
     })
     if (updated === undefined) {
       return { summary: null, skipped: true, reason: 'no-summary', beforeChars, afterChars: 0 }
     }
-    return { summary: updated, skipped: false, reason: 'recompressed', beforeChars, afterChars: updated.body.length }
+    return { summary: updated, skipped: false, reason, beforeChars, afterChars: updated.body.length }
   }
 
   /**

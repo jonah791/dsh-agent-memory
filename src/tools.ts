@@ -6651,7 +6651,7 @@ function buildRecompress(deps: MemoryToolDeps): ToolDefinition {
   return defineTool({
     name: 'memory_recompress',
     deferLoading: true,
-    description: '重压一条已超预算的概要：先用自己的正文整篇重压一次（快路）；若产出仍超预算，自动按标题/段落/换行/字符切成有界片段，逐段压缩后合并（最多 24 段，失败不递归重试）。最终正文+包装头必须 ≤ maxChars 才**整体替换**并把旧版推入 revisions；超限或并发改动则 fail-closed 保持原文不动。只对 kind=summary 且 level/bucket 齐全的条目有效；已在预算内跳过。与常规时间压缩的分工：常规压缩「已存在即跳过」，本工具是那个幂等结果的显式出口。',
+    description: '重压一条已超预算的概要：先用自己的正文整篇重压一次（快路）；若产出仍超预算，自动按标题/段落/换行/字符切成有界片段，逐段压缩后合并（最多 24 段，合并首次超限只收紧重试一次，无递归重试）。模型合并两次仍超预算时，最后确定性节选最短合并稿的开头+结尾并**显式标注非模型重写**（不编造、不静默截断）；仍受同一字数硬闸约束，声明都容不下则 fail-closed。最终正文+包装头必须 ≤ maxChars 才**整体替换**并把旧版推入 revisions；并发改动让位不覆盖，原文不动。只对 kind=summary 且 level/bucket 齐全的条目有效；已在预算内跳过。与常规时间压缩的分工：常规压缩「已存在即跳过」，本工具是那个幂等结果的显式出口。',
     parameters: {
       id: { type: 'string', description: '概要条目 id（来自 memory_audit 的候选，或 recall / memory_browse 的输出）。' },
       maxChars: { type: 'integer', description: '本次重压的正文上限（字符）；缺省 4000 —— 比首压预算 6000 更严，因为重压的触发条件恰恰是「它超了」。' },
@@ -6669,7 +6669,9 @@ function buildRecompress(deps: MemoryToolDeps): ToolDefinition {
       },
       render: (args, value) => [{
         type: 'text',
-        text: value.skipped
+        text: !value.skipped && value.note === 'recompressed-excerpt'
+          ? `已保底缩短（确定性节选，非模型重写）：模型合并稿仍超预算，仅保留其开头与结尾并省略中间；${value.beforeChars} → ${value.afterChars} 字，完整旧概要仍在 revisions 可回溯`
+          : value.skipped
           ? (value.note === 'over-budget'
             // 2026-11-03 实测两样本：月概要 20,710→20,973（变长）、20,973→20,960（只省 13）。
             // 两万字级别的概要靠「再压一次」压不动 ⇒ 这里必须给出下一步，否则它是个没有出口的状态。
