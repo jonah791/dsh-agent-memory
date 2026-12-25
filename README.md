@@ -12,7 +12,7 @@
 
 <p align="center">
 <a href="https://github.com/jonah791/dsh-agent-memory"><img src="https://img.shields.io/badge/version-0.32.5-blue" alt="version"></a>
-  <img src="https://img.shields.io/badge/License-MIT-green" alt="license">
+  <img src="https://img.shields.io/badge/License-PolyForm_Noncommercial_1.0.0-orange" alt="license">
   <img src="https://img.shields.io/badge/TypeScript-3178C6" alt="TypeScript">
   <!-- tests 徽章刻意不带数字：精确条数由 `npm test` 输出，写死在这里的数码第二天就过期，
        而它无法被机械校验（测试自己数自己会自指）⇒ 不可核的数字不如说清「通过状态见 npm test」 -->
@@ -341,7 +341,7 @@ node tests/recall-eval/run-eval.mjs         # 跑评测：top1 / top5 / MRR / �
 
 ## License
 
-MIT © jonah791
+PolyForm Noncommercial License 1.0.0 © jonah791
 
 ---
 
